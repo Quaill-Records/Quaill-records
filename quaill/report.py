@@ -47,8 +47,8 @@ def render_text(rep: Report) -> str:
     assert log is not None
     L.append(f"kind     {log.kind}")
     L.append(f"sha256   {log.sha256}" + (f"  (over {len(log.files)} files)" if len(log.files) > 1 else ""))
-    L.append(f"witness  {rep.witness_path or 'none supplied'}")
-    L.append(f"pubkey   {rep.pubkey_path or 'none supplied (signatures checked against the key announced in the bag, if any)'}")
+    L.append(f"witness  {rep.witness_path or 'none supplied'}" + ("  (found next to the log: the log holder's word, not an outside witness)" if rep.witness_from_log else ""))
+    L.append(f"pubkey   {rep.pubkey_path or 'none supplied (signatures checked against the key announced in the bag, if any)'}" + ("  (found next to the log: the log holder's word, not a trusted key)" if rep.pubkey_from_log else ""))
     if rep.tsa_cert_path:
         L.append(f"tsa cert {rep.tsa_cert_path}")
     chans = len(log.topic_counts)
@@ -61,6 +61,8 @@ def render_text(rep: Report) -> str:
     if c and c.present:
         if c.truncated:
             notes["L1 integrity"] = "end of log cut off (per witness)"
+        elif c.witness_present and c.witness_from_log:
+            notes["L1 integrity"] = f"chain of {len(c.links):,} links, witness came with the log (not an outside witness)"
         elif c.witness_present:
             notes["L1 integrity"] = f"chain of {len(c.links):,} links, " + ("witnessed to the end" if c.complete_per_witness else f"witnessed through {fmt_rel(c.witnessed_through_time, log.start) if c.witnessed_through_time else '?'}")
         else:
@@ -159,6 +161,8 @@ def render_json(rep: Report) -> dict:
             "recorder": log.library,
             "witness": rep.witness_path,
             "pubkey": rep.pubkey_path,
+            "witness_from_log": rep.witness_from_log,
+            "pubkey_from_log": rep.pubkey_from_log,
             "profile": {"name": rep.profile["name"], "version": rep.profile.get("version")} if rep.profile else None,
             "start": fmt_abs(log.start),
             "end": fmt_abs(log.end),
@@ -229,6 +233,8 @@ def render_who(rep: Report, at: str) -> str:
     if c and c.present:
         if any(f.severity == "fail" for f in c.findings):
             lines.append("  Integrity: the chain or witness check FAILED for this log; see the full report before relying on this answer.")
+        elif c.witness_present and c.witness_from_log:
+            lines.append("  Integrity: chain intact; the only witness came with the log, so a cut end cannot be ruled out.")
         elif c.witness_present and c.witnessed_through_time is not None and t <= c.witnessed_through_time:
             lines.append("  Integrity: chain intact and witnessed through this time.")
         elif c.witness_present:

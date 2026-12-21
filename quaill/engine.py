@@ -24,6 +24,8 @@ class Report:
     witness_path: str | None = None
     pubkey_path: str | None = None
     tsa_cert_path: str | None = None
+    witness_from_log: bool = False  # found next to the log rather than named with --witness
+    pubkey_from_log: bool = False  # found next to the log rather than named with --pubkey
     format_findings: list[Finding] = field(default_factory=list)
     chain: ChainResult | None = None
     control: ControlResult | None = None
@@ -54,7 +56,7 @@ class Report:
             g["L1 integrity"] = "NOT ASSESSABLE"
         elif any(f.severity == "fail" for f in c.findings):
             g["L1 integrity"] = "FAIL"
-        elif not c.witness_present:
+        elif not c.witness_confirms:  # no witness, one that came with the log, or one that does not reach the last session
             g["L1 integrity"] = "PARTIAL"
         else:
             g["L1 integrity"] = "PASS"
@@ -132,8 +134,10 @@ def run(path: str, profile_name: str | None = "quaill-control", witness_path: st
     log = rep.log
 
     asked_for_witness = bool(witness_path)
+    witness_from_log = False
     if witness_path is None:
         witness_path = default_witness_path(path)
+        witness_from_log = witness_path is not None
     witness = None
     if witness_path:
         try:
@@ -142,13 +146,15 @@ def run(path: str, profile_name: str | None = "quaill-control", witness_path: st
         except Exception as e:  # a witness the caller named but the checker could not use must not end in "meets checks"
             rep.format_findings.append(Finding("WITNESS_UNREADABLE", "L1", "fail" if asked_for_witness else "warn", f"witness file {witness_path} could not be read: {e}" + ("; the end of the log was not checked against it" if asked_for_witness else "")))
 
+    rep.witness_from_log = witness_from_log and witness is not None
     if pubkey_path is None:
         pubkey_path = default_pubkey_path(path)
+        rep.pubkey_from_log = pubkey_path is not None
     rep.pubkey_path = pubkey_path or None
 
     rep.format_findings.extend(check_format(log))
     op_topics = (rep.profile or {}).get("operator_command_topics")
-    rep.chain = verify_chain(log, witness, rep.pubkey_path, tsa_cert, op_topics)
+    rep.chain = verify_chain(log, witness, rep.pubkey_path, tsa_cert, op_topics, rep.witness_from_log, rep.pubkey_from_log)
     rep.control = check_control(log, op_topics, rep.chain.signed_time, rep.chain)
     rep.completeness = check_completeness(log, rep.chain, int(gap_seconds * NS))
     if rep.profile is not None:

@@ -75,9 +75,23 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
     has_chain = chain is not None and chain.present
 
     def unseen(m) -> bool:
-        return has_chain and m.topic in chain.chained_topics and id(m) not in chain.matched_ids
+        # with a chain in the log, a message without a link is the file holder's word, whatever its topic: a claimant
+        # can plant command traffic on a topic name the chain never covered just as easily as on one it did
+        return has_chain and id(m) not in chain.matched_ids
     pats = [p.lower() for p in (operator_patterns or DEFAULT_OPERATOR_PATTERNS)]
     r.operator_topics = sorted(t for t in log.topic_counts if t not in QUAILL_TOPICS and any(fnmatch.fnmatch(t.lower(), p) for p in pats))
+    if has_chain:
+        never = [t for t in r.operator_topics if t not in chain.chained_topics]
+        if never:
+            F.append(
+                Finding(
+                    "OPERATOR_TOPIC_UNCHAINED",
+                    "L2",
+                    "warn",
+                    f"operator command topic(s) {', '.join(never)} carry {sum(log.topic_counts[t] for t in never)} message(s) but not one chain link: the chain node never covered them, so their traffic is not evidence of who drove "
+                    "(anyone holding the file could have added it); a recorder must chain every topic a human could command through",
+                )
+            )
     reports = []
     malformed = 0
     for m in log.by_topic(CONTROL_TOPIC):
@@ -162,10 +176,20 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
         op = sorted((T(m), m.hash) for m in log.messages if m.topic in r.operator_topics and not unseen(m))
         unseen_ops = sum(1 for m in log.messages if m.topic in r.operator_topics and unseen(m))
         op_times = [t for t, _ in op]
+        # Consecutive not-human segments count as one stretch: a mode source that flaps between AUTONOMOUS sub-modes
+        # (or between operators of an empty seat) every half second would otherwise keep each segment under the bar.
+        stretches: list[list] = []  # [t_start, t_end, mode names]
         for s in segs:
             if s.who in ("human", "unknown"):
                 continue
-            i, j = bisect.bisect_left(op_times, s.t_start), bisect.bisect_left(op_times, s.t_end)
+            if stretches and stretches[-1][1] == s.t_start:
+                stretches[-1][1] = s.t_end
+                if s.mode_name not in stretches[-1][2]:
+                    stretches[-1][2].append(s.mode_name)
+            else:
+                stretches.append([s.t_start, s.t_end, [s.mode_name]])
+        for t_start, t_end, names in stretches:
+            i, j = bisect.bisect_left(op_times, t_start), bisect.bisect_left(op_times, t_end)
             if j - i == 0:
                 continue
             distinct = len({h for _, h in op[i:j]})
@@ -176,7 +200,7 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                         "L2",
                         "fail",
                         f"{j - i} operator command message(s) ({distinct} distinct) on {', '.join(r.operator_topics)} between {fmt_rel(op_times[i], start)} and {fmt_rel(op_times[j - 1], start)} "
-                        f"while control was reported {s.mode_name}: the control report does not match the robot's own command traffic"
+                        f"while control was reported {' / '.join(names)}: the control report does not match the robot's own command traffic"
                         + (f" ({unseen_ops} command message(s) without a chain link were not counted; the chain check reports them)" if unseen_ops else ""),
                         op_times[i],
                         op_times[j - 1],

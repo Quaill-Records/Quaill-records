@@ -81,6 +81,8 @@ class ChainResult:
     matched_ids: set[int] = field(default_factory=set)  # id(message) of every message a link was paired with (any session, clock steps or not)
     chained_topics: set[str] = field(default_factory=set)  # topics the chain holds at least one link for: the chain node was subscribed to them
     witness_present: bool = False
+    witness_from_log: bool = False  # found next to the log, not named by the person checking: the log holder's word, not an outside witness
+    witness_later_session: bool = False  # the witness holds heads of a session that began after this file ends: the end is not confirmed
     witnessed_through_seq: int | None = None  # in the last segment
     witnessed_through_time: int | None = None
     truncated: bool = False
@@ -89,7 +91,13 @@ class ChainResult:
 
     @property
     def complete_per_witness(self) -> bool:
-        return self.witness_present and not self.truncated and self.witnessed_through_seq == self.last_seq
+        return self.witness_confirms and self.witnessed_through_seq == self.last_seq
+
+    @property
+    def witness_confirms(self) -> bool:
+        # the only basis for L1 PASS: a witness the person checking named (not one that came with the log) that matches the log's last
+        # session and knows no session after it
+        return self.witness_present and not self.witness_from_log and not self.truncated and not self.witness_later_session and self.witnessed_through_seq is not None
 
 
 def load_witness(path: str | None) -> dict | None:
@@ -136,19 +144,25 @@ def _span(times: list[int], start: int) -> str:
     return fmt_rel(t0, start) if t0 == t1 else f"{fmt_rel(t0, start)} to {fmt_rel(t1, start)}"
 
 
-def _announced_keys(log: LogFile) -> dict[str, str]:
-    """session_id -> device_pubkey hex announced on START events inside the bag."""
+def _announced_keys(log: LogFile, segs: list[Segment] | None = None) -> dict[str, str]:
+    """session_id -> device_pubkey hex announced on START events inside the bag. A START marker names the robot's
+    session; the chain session it was chained in (if any) gets the same key, so a chain session finds the key its
+    own START announced even when the two ids differ."""
     from .mcapio import SESSION_TOPIC
 
+    chain_session_of = {d["msg_sha256"]: s.session_id for s in (segs or []) for d in s.links}
     out: dict[str, str] = {}
     for m in log.by_topic(SESSION_TOPIC):
         d = m.body()
         if isinstance(d, dict) and d.get("event") == "START" and d.get("device_pubkey"):
             out[str(d.get("session_id") or "")] = str(d["device_pubkey"])
+            cs = chain_session_of.get(m.hash)
+            if cs is not None:
+                out.setdefault(cs, str(d["device_pubkey"]))
     return out
 
 
-def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None, F: list[Finding], start: int) -> None:
+def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None, F: list[Finding], start: int, trusted_from_log: bool = False) -> None:
     """Checks link signatures. trusted_pub: path to a public key the caller trusts (PEM or hex), or None."""
     from .keys import CRYPTO, Verifier, key_id
 
@@ -157,24 +171,44 @@ def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None
         F.append(Finding("SIGNATURE_UNCHECKED", "L1", "warn", "the 'cryptography' package is not installed, so link signatures were not checked" + (" and the supplied public key was not used" if trusted_pub else "")))
         return
     trusted = None
+    kname = "the key file found next to the log" if trusted_from_log else "the supplied device key"  # a key file that came with the log is the log holder's word
     if trusted_pub:
         try:
             trusted = Verifier.load(trusted_pub)
         except Exception as e:
             F.append(Finding("PUBKEY_UNREADABLE", "L1", "fail", f"could not read the supplied public key {trusted_pub}: {e}; the chain was not checked against it"))
+    announced = _announced_keys(log, segs)
     if not signed:
         if trusted is not None:  # the caller expects this device's signatures; a chain without any was not made by that key
             F.append(Finding("KEY_MISMATCH", "L1", "fail", f"a device key ({trusted.key_id}) was supplied, but no link carries a signature: this chain was not produced by that key (rebuilt without signing, or the recorder never signed)"))
+        elif announced:  # the bag's own START marker says the recorder had a key; a recorder with a key signs every link
+            try:
+                ids = sorted({Verifier.from_hex(h).key_id for h in announced.values()})
+            except Exception:
+                ids = ["?"]
+            F.append(Finding("KEY_MISMATCH", "L1", "fail", f"the START marker announces device key {', '.join(ids)}, but no link carries a signature: the chain was rebuilt without signing, or the signatures were stripped (a recorder that announces a key signs every link)"))
         else:
             F.append(Finding("UNSIGNED", "L1", "info", "chain links carry no device signature: anyone holding the file could extend or rebuild the chain; only the witness can tell"))
         return
-    announced = _announced_keys(log)
+    unsigned_sessions: list[Segment] = []
+    verified_by: dict[str, str] = {}  # session -> key id its links verify against (any source)
+    claimed_by: dict[str, str] = {}  # session -> key id its links claim
     for s in segs:
         sig_links = [d for d in s.links if d.get("sig")]
         if not sig_links:
+            ann_hex = announced.get(s.session_id)
+            if ann_hex is None and len(set(announced.values())) == 1:
+                ann_hex = next(iter(announced.values()))
             if trusted is not None:
                 F.append(Finding("KEY_MISMATCH", "L1", "fail", f"session {s.session_id or '?'}: no link carries a signature, although a device key ({trusted.key_id}) was supplied", s.links[0]["recv_time"], s.links[-1]["recv_time"]))
+            elif ann_hex:
+                try:
+                    ann_id = Verifier.from_hex(ann_hex).key_id
+                except Exception:
+                    ann_id = "?"
+                F.append(Finding("KEY_MISMATCH", "L1", "fail", f"session {s.session_id or '?'}: no link carries a signature, although the bag's START marker announces device key {ann_id}: this session was not produced by the recorder that announced the key (anyone can write an unsigned chain)", s.links[0]["recv_time"], s.links[-1]["recv_time"]))
             else:
+                unsigned_sessions.append(s)
                 F.append(Finding("UNSIGNED", "L1", "info", f"session {s.session_id or '?'}: links carry no device signature"))
             continue
         if len(sig_links) != len(s.links):
@@ -183,6 +217,7 @@ def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None
         if len(kids) > 1:
             F.append(Finding("KEY_CHANGED", "L1", "fail", f"session {s.session_id or '?'}: links are signed by {len(kids)} different keys ({', '.join(sorted(k for k in kids if k))})"))
         kid = sorted(kids)[0] or "?"
+        claimed_by[s.session_id] = kid
         ann_hex = announced.get(s.session_id)
         if ann_hex is None and len(set(announced.values())) == 1:  # one key announced for the whole bag
             ann_hex = next(iter(announced.values()))
@@ -190,9 +225,9 @@ def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None
         source = None
         if trusted is not None:
             if trusted.key_id in kids:
-                verifier, source = trusted, "the supplied public key"
+                verifier, source = trusted, ("the key file found next to the log" if trusted_from_log else "the supplied public key")
             else:
-                F.append(Finding("KEY_MISMATCH", "L1", "fail", f"session {s.session_id or '?'}: links are signed by key {kid} but the supplied device key is {trusted.key_id}: this chain was not produced by the expected device key", s.links[0]["recv_time"], s.links[-1]["recv_time"]))
+                F.append(Finding("KEY_MISMATCH", "L1", "fail", f"session {s.session_id or '?'}: links are signed by key {kid} but {kname} is {trusted.key_id}: this chain was not produced by the expected device key", s.links[0]["recv_time"], s.links[-1]["recv_time"]))
                 continue
         elif ann_hex:
             try:
@@ -208,15 +243,50 @@ def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None
             F.append(Finding("SIGNED_UNVERIFIED", "L1", "warn", f"session {s.session_id or '?'}: {len(sig_links)} links signed by key {kid}, but no public key is available (none announced in the bag, none supplied with --pubkey); signatures not checked"))
             continue
         bad = [d for d in sig_links if not verifier.verify_link(d["link"], d["sig"])]
+        if not bad:
+            verified_by[s.session_id] = verifier.key_id
         if bad:
             F.append(Finding("SIGNATURE_INVALID", "L1", "fail", f"session {s.session_id or '?'}: {len(bad)} of {len(sig_links)} link signatures do not verify against {source} (first at {fmt_rel(bad[0]['recv_time'], start)})", bad[0]["recv_time"], bad[-1]["recv_time"]))
+        elif trusted_from_log and verifier is trusted:
+            F.append(Finding("SIGNED_ANNOUNCED", "L1", "info", f"session {s.session_id or '?'}: all {len(sig_links)} links verify against key {kid} from the key file found next to the log; whoever handed over the log supplied that file, so this only shows the chain is self-consistent: give the device's public key from a source the log's holder does not control (--pubkey) to confirm it"))
         elif source.startswith("the supplied"):
             F.append(Finding("SIGNED_TRUSTED", "L1", "info", f"session {s.session_id or '?'}: all {len(sig_links)} links signed by device key {kid}, verified against the supplied public key"))
         else:
             F.append(Finding("SIGNED_ANNOUNCED", "L1", "info", f"session {s.session_id or '?'}: all {len(sig_links)} links verify against key {kid} announced inside the bag; a rebuilt chain could announce its own key, so supply the device's public key (--pubkey) or a witness to confirm it"))
+    # One recorder keeps its key across restarts. A session that is unsigned next to a signed one, or signed by another
+    # key, was written by someone else: the cheapest way to hide a cut is to rebuild everything after it as a "new
+    # session" that needs no key, or one that announces its own. The single-session rule (KEY_CHANGED) must reach
+    # across sessions too.
+    signed_sessions = [s for s in segs if any(d.get("sig") for d in s.links)]
+    if unsigned_sessions and signed_sessions:
+        for s in unsigned_sessions:
+            other = signed_sessions[0]
+            F.append(
+                Finding(
+                    "SIGNATURE_PARTIAL",
+                    "L1",
+                    "fail",
+                    f"session {s.session_id or '?'} ({fmt_rel(s.links[0]['recv_time'], start)} to {fmt_rel(s.links[-1]['recv_time'], start)}) carries no signatures while session {other.session_id or '?'} is signed by key {verified_by.get(other.session_id) or next((d.get('key_id') for d in other.links if d.get('sig')), '?')}: "
+                    "one recorder keeps its key across restarts, and anyone can write an unsigned chain, so this session was not produced by the recorder that signed the other",
+                    s.links[0]["recv_time"],
+                    s.links[-1]["recv_time"],
+                )
+            )
+    by_session = {**claimed_by, **verified_by}  # a verified key over a claimed one; a claim of a different key is already a second key
+    if len(set(by_session.values())) > 1:
+        F.append(
+            Finding(
+                "KEY_CHANGED",
+                "L1",
+                "fail",
+                "the sessions in this log are signed by different device keys ("
+                + ", ".join(f"{sid or '?'}: {k}" for sid, k in by_session.items())
+                + "): one recorder keeps its key across restarts; a session rebuilt by someone else can announce its own key in a planted START marker",
+            )
+        )
 
 
-def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = None, tsa_cert=None, operator_patterns: list[str] | None = None) -> ChainResult:
+def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = None, tsa_cert=None, operator_patterns: list[str] | None = None, witness_from_log: bool = False, pubkey_from_log: bool = False) -> ChainResult:
     r = ChainResult()
     F = r.findings
     start = log.start
@@ -331,7 +401,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
     r.last_seq, r.last_link, r.last_time = last["seq"], last["link"], last["recv_time"]
 
     # 1b. Device signatures on the links.
-    verify_signatures(log, segs, trusted_pub, F, start)
+    verify_signatures(log, segs, trusted_pub, F, start, pubkey_from_log)
 
     # 2. Every link must match a message in the file, byte for byte. Pairing is by content hash.
     #    Identical messages (a stopped robot publishes thousands of all-zero commands) share a hash, so:
@@ -346,6 +416,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
     missing: list[dict] = []
     order_viol = 0
     max_skew = 0
+    all_offsets: list[int] = []  # log_time - recv_time over every paired link: how the recorder's clock maps onto the bag's
     start_at: dict[str, int] = {}
     for m in log.by_topic(SESSION_TOPIC):
         d = m.body()
@@ -449,17 +520,32 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
         #     time (or the bag clock stepped on its own). The checks that build timelines read signed time.
         #     A session whose recorder clock stepped back (TIME_JUMP) gives no usable frame: bag time is kept
         #     there, and the step itself is already on the report. A forger cannot manufacture that step.
-        if offsets and s.session_id not in jumped:
-            srt = sorted(offsets)
-            offset = srt[len(srt) // 2]
-            for i, d in enumerate(s.links):
-                m = paired[i]
-                if m is None:
-                    continue
-                st = d["recv_time"] + offset
-                r.signed_time[id(m)] = st
-                if abs(m.log_time - st) > MOVE_TOLERANCE:
-                    moved_msgs.append((m, m.log_time - st))
+        #     A session whose recorder clock stepped (TIME_JUMP) has one offset per stretch between steps instead:
+        #     a step shows in the signed clock as a jump while the bag clock runs on smoothly, which nobody without
+        #     the device key can manufacture; a moved message shows the other way round (bag time jumps, signed time
+        #     runs on), so it still disagrees with the stretch it sits in.
+        if offsets:
+            all_offsets.extend(offsets)
+            idx = [i for i in range(n) if paired[i] is not None]  # seq order
+            runs: list[list[int]] = [idx]
+            if s.session_id in jumped:
+                runs = [[idx[0]]]
+                for a, b in zip(idx, idx[1:]):
+                    dlog = paired[b].log_time - paired[a].log_time
+                    drecv = s.links[b]["recv_time"] - s.links[a]["recv_time"]
+                    if drecv < -ORDER_TOLERANCE or (abs(dlog) <= MOVE_TOLERANCE and abs(drecv - dlog) > MOVE_TOLERANCE):
+                        runs.append([b])  # the recorder's clock stepped here
+                    else:
+                        runs[-1].append(b)
+            for run in runs:
+                offs = sorted(paired[i].log_time - s.links[i]["recv_time"] for i in run)
+                offset = offs[len(offs) // 2]
+                for i in run:
+                    m = paired[i]
+                    st = s.links[i]["recv_time"] + offset
+                    r.signed_time[id(m)] = st
+                    if abs(m.log_time - st) > MOVE_TOLERANCE:
+                        moved_msgs.append((m, m.log_time - st))
     r.matched_ids = set(taken)
     r.chained_topics = {d["topic"] for d in r.links}
     uncovered = [m for ms in pool.values() for m in ms if id(m) not in taken]
@@ -583,18 +669,23 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
             )
         )
 
-    # Unchained messages. Inside the stretch a chain covers a topic (bag time of its first to its last matched
-    # message on that topic), the chain node was subscribed to it and saw every message, so a control report or
-    # session marker without a link there was added afterwards, or the chain node never saw it: either way the
-    # control timeline cannot be read as written. Outside that stretch (before the chain node had subscribed to
-    # the topic, after it stopped, between two sessions) the file alone cannot say, so it is a warning.
+    # Unchained messages. Inside the stretch a chain covers a topic (bag time of the session's first matched message
+    # on that topic to the session's last matched message on any topic), the chain node was subscribed to it and saw
+    # every message, so a control report or session marker without a link there was added afterwards, or the chain
+    # node never saw it: either way the control timeline cannot be read as written. The stretch runs to the end of
+    # the session, not to the last chained message on the topic: a mode source that stops reporting does not
+    # unsubscribe the chain node, so reports planted after the last real one are inserted all the same. Outside
+    # that stretch (before the chain node had subscribed to the topic, after the session stopped, between two
+    # sessions) the file alone cannot say, so it is a warning.
     topic_of = {(d["session_id"], d["seq"]): d["topic"] for d in r.links}
     per_topic: dict[tuple[str, str], list[int]] = defaultdict(list)
+    session_end: dict[str, int] = {}
     for key, t in r.matched_time.items():
         per_topic[(key[0], topic_of.get(key, ""))].append(t)
+        session_end[key[0]] = max(session_end.get(key[0], t), t)
     covered: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for (sid, topic), ts in per_topic.items():
-        covered[topic].append((min(ts), max(ts)))
+        covered[topic].append((min(ts), session_end[sid]))
     earliest_matched = min(r.matched_time.values()) if r.matched_time else log.end
     restart_starts = [start_at[s.session_id] for s in segs[1:] if s.session_id in start_at]
     counts: dict[str, int] = defaultdict(int)
@@ -637,13 +728,18 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
         F.append(Finding("UNWITNESSED", "L1", "warn", "no outside witness: the chain is intact, but cutting off the end of the log would not be detectable from the file alone"))
         return r
     r.witness_present = True
+    r.witness_from_log = witness_from_log
+    if witness_from_log:
+        F.append(Finding("WITNESS_FROM_LOG", "L1", "warn", "the witness file was found next to the log, so it came from whoever handed over the log: it can show that something was cut or changed, but it cannot confirm that nothing was (its holder could trim it along with the log); "
+                         "name it with --witness only if you got it from a party the log's holder does not control"))
     entries = sorted((e for e in witness.get("entries", []) if "seq" in e and "link" in e), key=lambda e: (str(e.get("session_id") or ""), int(e["seq"])))
     if not entries:
-        F.append(Finding("WITNESS_EMPTY", "L1", "warn", "witness file has no entries"))
+        F.append(Finding("WITNESS_EMPTY", "L1", "warn" if witness_from_log else "fail", "witness file has no entries" + ("" if witness_from_log else ": a witness you named that confirms nothing must not end in meets checks")))
         return r
     seg_by_sid = {s.session_id: s for s in segs}
     reported_trunc: set[str] = set()
     unknown_sessions: set[str] = set()
+    unknown_heads: dict[str, list[dict]] = defaultdict(list)  # session the log does not have -> its witness entries
     heads_before: dict[str, int] = defaultdict(int)  # session -> witness heads older than the file's first link
     matched_any = False  # at least one entry belongs to a session this file has
     seq_index: dict[str, dict[int, dict]] = {}  # session -> seq -> link, built once; a 20,000-entry witness must not rebuild it per entry
@@ -654,6 +750,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
         if seg is None:
             if sid and sid not in seg_by_sid:
                 unknown_sessions.add(sid)
+                unknown_heads[sid].append(e)
             else:
                 F.append(Finding("WITNESS_AMBIGUOUS", "L1", "warn", f"witness entry seq {seq} names no session and the log has {len(segs)} sessions; cannot be matched"))
             continue
@@ -703,8 +800,45 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
         if seg is segs[-1] and (r.witnessed_through_seq is None or seq > r.witnessed_through_seq):
             r.witnessed_through_seq = seq
             r.witnessed_through_time = r.matched_time.get((seg.session_id, seq), d["recv_time"])
+    # A witnessed session the log does not have. Where its heads fall tells what that means: inside this file's
+    # span, the recorder was chaining a session while this bag was recording and the file holds none of it (its
+    # links were removed); after the file ends, the recorder went on or restarted after the last message here, so
+    # this file is not the end of the recording as far as the witness knows (the bag may have been stopped first,
+    # or the file cut at the session boundary: the witness cannot confirm the end either way); before the file
+    # begins, an earlier run (the usual case: a restart's witness directory still holds the dead session).
+    srt = sorted(all_offsets)
+    bag_offset = srt[len(srt) // 2] if srt else 0  # recorder time -> bag time
     for sid in sorted(unknown_sessions):
-        F.append(Finding("WITNESS_OTHER_SESSION", "L1", "info", f"witness has entries for session {sid}, which is not in this log (another bag, or the recorder ran without the bag)"))
+        placed = [int(e["recv_time"]) + bag_offset for e in unknown_heads[sid] if e.get("recv_time") is not None]
+        inside = [t for t in placed if start + SKEW_TOLERANCE <= t <= log.end - SKEW_TOLERANCE]
+        after = [t for t in placed if t > log.end - SKEW_TOLERANCE]
+        if inside:
+            F.append(
+                Finding(
+                    "WITNESS_SESSION_MISSING",
+                    "L1",
+                    "fail",
+                    f"the witness holds {len(inside)} chain head(s) of session {sid} from {_span(inside, start)}, inside this file's span, but the file has no chain for that session: "
+                    "the recorder was chaining it while this bag was recording, so its links were removed from the file (or this witness belongs to another robot's recording)",
+                    min(inside),
+                    max(inside),
+                )
+            )
+        elif after:
+            r.witness_later_session = True
+            F.append(
+                Finding(
+                    "WITNESS_LATER_SESSION",
+                    "L1",
+                    "warn",
+                    f"the witness holds {len(after)} chain head(s) of session {sid} from {_span(after, start)}, after this file ends: the recorder went on, or restarted, after the last message here; "
+                    "the bag may have been stopped first, or the file was cut at the session boundary, and the witness cannot confirm which, so it does not confirm where this recording ends",
+                    min(after),
+                    max(after),
+                )
+            )
+        else:
+            F.append(Finding("WITNESS_OTHER_SESSION", "L1", "info", f"witness has entries for session {sid}, which is not in this log (an earlier run, or another bag)"))
     for sid, n in sorted(heads_before.items()):
         F.append(Finding("WITNESS_BEFORE_START", "L1", "info", f"witness holds {n} head(s) from before the file begins (session {sid or '?'}); they cannot be checked against this file"))
 

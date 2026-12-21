@@ -12,6 +12,8 @@ From anywhere, with the project's Python (needs `mcap`, `cryptography`, `asn1cry
 python tests/attacks/_baseline.py        # once: writes the two base logs into tests/attacks/out/
 python tests/attacks/forgery.py          # ~2 min
 python tests/attacks/forgery2.py         # ~1 min, the second pass (below)
+python tests/attacks/forgery4.py         # ~1 min, files that came with the log (below)
+python tests/attacks/forgery5.py         # ~3 min, sessions, signatures and clock steps as hiding places (below)
 python tests/attacks/robustness.py       # ~2 min
 python tests/attacks/receipts_attack.py  # seconds
 python tests/attacks/cli_ux.py           # ~4 min
@@ -26,6 +28,8 @@ Each script writes `results-<name>.json` (one row per attack: `attack`, `expecte
 |---|---|---|---|---|---|
 | `forgery.py` | 78 (39 attacks × JSON and CDR) | 70 | 8 | 0 | edits, deletions, insertions, reorders, truncations, chain rebuilds with and without the device key, session relabels, witness and key swaps, cross-file splices |
 | `forgery2.py` | 34 (17 cases × JSON and CDR) | 29 | 5 | 0 | the third pass: a moved incident instead of a moved human, planted command traffic, a chain split in two by relabeling to hide a cut in the middle, unchained shutdown markers as explanations, a planted report inside a sidecar outage, a constant hidden command |
+| `forgery4.py` | 18 (9 cases × JSON and CDR) | 18 | 0 | 0 | an empty or trimmed witness handed over next to the log, a forger's key file next to the log, the real key file next to a forged log; guards for honest logs with named and found files |
+| `forgery5.py` | 36 (18 cases × JSON and CDR) | 36 | 0 | 0 | a cut hidden behind an unsigned or self-announced new chain session, stripped signatures, a witnessed session the file no longer holds, the human stretch moved in a log whose recorder clock stepped, mode flapping under the distinct-messages bar, commands planted on a never-chained topic, a reporting hole filled with unchained reports; guards for every honest restart, crash and clock-step shape |
 | `robustness.py` | 117 | 117 | 0 | 0 | empty, truncated and garbage files in every container; malformed chain links, witness files, profiles and mappings; odd flags |
 | `receipts_attack.py` | 14 | 12 | 2 | 0 | real freetsa.org receipt moved, altered, stripped; forged receipts with a self-signed certificate; wrong `--tsa-cert`; rejection status; bogus SignerInfo |
 | `cli_ux.py` | 66 | 66 | 0 | 0 | `who --at` with every malformed time; `verify` on `.`, `D:`, `con`, `nul`, `C:\Windows`; unicode paths on a cp1252 pipe; `--profile`/`--witness`/`--pubkey`/`--tsa-cert` typos; `gen` edge cases; `stamp` against an unreachable authority |
@@ -74,6 +78,38 @@ Six attack families got through the checker as it stood after the second pass; e
 
 Guards added with them: shifting every message uniformly in bag time (a bag clock that simply differs from the recorder clock) stays exit 0, and shifting everything except the human stretch is still caught on the human stretch.
 
+## What the fourth pass found (`forgery4.py`), and what was changed
+
+The checker picks up `<log>.witness.json` and `<log>.pubkey.pem` on its own. Those files come from whoever hands over the log, so they are that party's word; the checker treated them as if the person checking had supplied them. Each attack was confirmed before the fix.
+
+| # | Attack | Before | After | Where |
+|---|---|---|---|---|
+| 28 | Cut the end (forged shutdown appended), put `{"entries": []}` next to the log as its witness | L1 **PASS** (the empty witness only raised a `WITNESS_EMPTY` warn), exit 0 | L1 PARTIAL, `WITNESS_FROM_LOG` warn; named with `--witness`, `WITNESS_EMPTY` is a fail | `chain.py`, `engine.py` (`grades`) |
+| 29 | Cut the end, trim the recorder's own witness file to the cut, leave it next to the log | L1 **PASS**, exit 0, no warnings | L1 PARTIAL, `WITNESS_FROM_LOG` | same: L1 PASS now needs a witness the person checking named, matching the last session |
+| 30 | Cut the end with no shutdown marker, trimmed witness next to the log | `ENDING_UNMARKED` warn ("witness confirms the recorder died"), exit 0 | `ENDING_UNEXPLAINED`, exit 1; with the witness named, the old result | `chain.py` (`complete_per_witness`) |
+| 31 | Rebuild the chain with your own key, put that key next to the log as `<log>.pubkey.pem` | **`SIGNED_TRUSTED`** "verified against the supplied public key" | `SIGNED_ANNOUNCED`, naming the key file found next to the log; the real key file there still fails `KEY_MISMATCH` | `chain.py` (`verify_signatures`) |
+
+The demo is unchanged (it names its files), and so is CI (`record_runs.sh` passes `--witness` and `--pubkey`).
+
+## What the fifth pass found (`forgery5.py`), and what was changed
+
+Each session was checked on its own, and the rules that tie a session to its recorder (one key, signed links) stopped at the session boundary. That made a "new session" the cheapest place to hide a cut. Each attack was confirmed before the fix; the demo, CI's shapes (clean, sidecar restart, crash, power cut and restart) and every suite above were rerun after it.
+
+| # | Attack | Before | After | Where |
+|---|---|---|---|---|
+| 32 | Cut the end, append a `CLEAN_SHUTDOWN` chained as link 1 of an **unsigned** new session (no key needed, no witness) | exit 0, "ending marked", `UNSIGNED` info for the new session | `KEY_MISMATCH` fail: the bag's START announces a key and this session carries no signature; with no key announced at all, `SIGNATURE_PARTIAL` (an unsigned session next to a signed one) | `chain.py` (`verify_signatures`) |
+| 33 | Erase two minutes from the middle (the incident with them), rebuild everything after as an unsigned new session shifted earlier in bag time so no gap shows | exit 0 | same | same |
+| 34 | Same, signed with the forger's own key and announced in a planted START for that session | exit 0: the real session's START names the robot session, not the chain session, so the two keys were never compared; the real session was merely `SIGNED_UNVERIFIED` | `KEY_CHANGED` fail: sessions in one log signed (or claiming to be signed) by different keys; the key lookup follows the chain, so a START chained in a session announces that session's key whatever ids it carries | same |
+| 35 | Blank `sig` and `key_id` on every link; the START still announces the device key | `UNSIGNED` info, exit 0 (link hashes do not cover the signature) | `KEY_MISMATCH` fail: a recorder that announces a key signs every link. Editing the START too means rebuilding the chain, which is the known unsigned-rebuild gap (needs `--pubkey` or a witness) | same |
+| 36 | Remove the whole last recorder session at one of its witnessed heads (sidecar-restart log), witness named | **L1 PASS**, `ENDING_UNMARKED` "witness confirms the recorder died", `WITNESS_OTHER_SESSION` info, exit 0 | `WITNESS_LATER_SESSION` warn (heads after the file ends), L1 PARTIAL, `ENDING_UNEXPLAINED` fail, exit 1 | `chain.py` (unknown witness sessions are placed on the bag's clock) |
+| 37 | Strip the second session's links; its witnessed heads fall inside the file's span | L1 **PASS** (the ending failed on its own) | `WITNESS_SESSION_MISSING` fail, L1 FAIL | same; heads from before the file begins stay `WITNESS_OTHER_SESSION` info (a restart's witness directory holds the dead session: CI run4b) |
+| 38 | Clock-back log (recorder clock stepped back 40 s mid-run) plus the move-human attack in bag time | exit 0, no `TIME_MOVED`; `who --at 5:30` named the operator at the bumper contact | `TIME_MOVED` fail; `who` answers from signed time. A stepped session gets one offset per stretch between steps instead of none: a step shows as a jump in the signed clock with the bag clock running on, which nobody without the device key can manufacture, while a moved message shows the other way round | `chain.py` (signed time) |
+| 39 | Hidden human (maker rechain) with the mode source flapping AUTONOMOUS / STEER_ONLY / VELOCITY_ONLY every 0.4 s, so no control segment holds 5 distinct teleop messages | exit 0 | `CONTROL_INCONSISTENT` fail: consecutive not-human segments count as one stretch | `checks/control.py` |
+| 40 | Claimant plants eight distinct commands on `/remote/cmd_vel`, a topic the chain never covered, while AUTONOMOUS | `CONTROL_INCONSISTENT` fail against the maker (the third-pass rule only discounted topics the chain *had* covered) | no `CONTROL_INCONSISTENT`; `OPERATOR_TOPIC_UNCHAINED` warn names the topic; with a chain in the log only chained messages are evidence | same |
+| 41 | Control reports stop after a takeover; the hole is filled with unchained reports | exit 0: the chain's coverage of the control topic ended at its last chained report, so the planted ones were "after it" (warn) | `MESSAGE_UNCHAINED` fail: a session's coverage of a topic runs to the session's last link, since a mode source that stops reporting does not unsubscribe the chain node | `chain.py` |
+
+Guards added with them: the untouched clock-back log stays exit 0 with no `TIME_MOVED`; shifting the tail of a gap log to close the gap is still `TIME_MOVED` (a session without a clock step keeps one offset); a recorder without a key (unsigned chain, nothing announced) stays `UNSIGNED` info; crash, clean-restart and sidecar-restart logs with the witness named stay exit 0 and L1 PASS; the chained hidden-teleop demo is still caught.
+
 ## What stays open (DESIGN-GAP), with the fix each would take
 
 | Attack | What the checker says | Why it is allowed today | Fix |
@@ -85,6 +121,8 @@ Guards added with them: shifting every message uniformly in bag time (a bag cloc
 | Delete the first 4 s of a topic's messages, keep the links (`forgery2.py`) | `MESSAGE_BEFORE_START` warn (JSON); CDR fails anyway because its identical Twist messages re-pair and `MESSAGE_MISSING`/`TIME_MOVED` fire | the 5 s late-subscription allowance per topic (rosbag2 discovers topics after they appear) | shorten the allowance once real bags show how late rosbag2 subscribes |
 | Forged receipt: self-signed certificate with CN `www.freetsa.org`, no `--tsa-cert` | `RECEIPT_VALID ... from www.freetsa.org, Free TSA` | the checker verifies the signature with the certificate embedded in the receipt and does not chain it to a root; the report names the authority so a reader can supply the real certificate | validate the embedded certificate against a supplied or bundled root (a few hours with `cryptography` + a pinned root list); until then, pass `--tsa-cert` in any dispute |
 | Insider cut + rebuilt witness + forged receipts on every head | passes (same gap) | same | same; with the real freetsa certificate supplied via `--tsa-cert` it fails `RECEIPT_INVALID` (row 12 of the receipts suite) |
+| In a session whose recorder clock stepped (`TIME_JUMP`), a block of messages moved in bag time into a recording gap | not caught (the gap's own clock jump makes the block its own stretch) | the session is already marked as one whose times cannot be taken at face value; sessions without a step keep one offset and catch it | sign the bag's own clock (a recorder that writes links in the bag process), or a witness head on each side of every gap |
+| A witness directory that holds a session recorded *after* this bag in another run | `WITNESS_LATER_SESSION` warn, L1 PARTIAL, `ENDING_UNEXPLAINED` if the log has no chained shutdown marker | the file cannot tell a later run from a cut at a session boundary | name the witness file of this bag's session(s) only, or a witness entry that says which bag a session was recorded into |
 
 Closed on the second pass: swapping two messages' log times, moving the whole human stretch in bag time, and shifting the MANUAL reports by 4 s are all `TIME_MOVED` failures now, because the control and completeness timelines are built from the signed `recv_time` of each matched link (shifted by the session's one clock offset) instead of the bag's `log_time`; `who --at` answers from the signed times. The move tolerance is 2 s, the same bound the duplicate pairing uses. A session whose recorder clock stepped back keeps bag time, since that step is already reported and cannot be forged without the device key. Also on that pass: an MCAP that ends before its first complete record is reported as such, with the file size, instead of a bare `EndOfFile`.
 
