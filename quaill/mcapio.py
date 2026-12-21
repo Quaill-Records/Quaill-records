@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -190,6 +191,26 @@ def to_plain(obj):
     return obj
 
 
+def ros1_command(schema_name: str | None, data: bytes) -> dict | None:
+    """The motion commands and joystick states of ROS 1, whose messages carry no padding. Everything else stays undecoded."""
+    kind = (schema_name or "").rsplit("/", 1)[-1]
+    p, out = 0, {}
+    if kind in ("TwistStamped", "Joy"):
+        _, sec, nsec, n = struct.unpack_from("<4I", data, 0)
+        p, out = 16 + n, {"header": {"stamp": {"sec": sec, "nanosec": nsec}}}
+    if kind in ("Twist", "TwistStamped"):
+        v = struct.unpack_from("<6d", data, p)
+        tw = {"linear": dict(zip("xyz", v[:3])), "angular": dict(zip("xyz", v[3:]))}
+        return {**out, "twist": tw} if out else tw
+    if kind == "Joy":
+        (n,) = struct.unpack_from("<I", data, p)
+        axes = struct.unpack_from(f"<{n}f", data, p + 4)
+        p += 4 + 4 * n
+        (n,) = struct.unpack_from("<I", data, p)
+        return {**out, "axes": list(axes), "buttons": list(struct.unpack_from(f"<{n}i", data, p + 4))}
+    return None
+
+
 @dataclass(slots=True)
 class Msg:
     topic: str
@@ -202,6 +223,7 @@ class Msg:
     schema_name: str | None
     schema_encoding: str | None = None
     schema_data: bytes | None = None
+    motion: tuple | None = None  # what a wheel odometry message measured (checks/motion.py), read while streaming
     _body: object = field(default=None, repr=False)
     _body_tried: bool = field(default=False, repr=False)
 
@@ -216,6 +238,8 @@ class Msg:
                     self._body = json.loads(self.data)
                 elif self.encoding == "cdr" and self.schema_encoding == "ros2msg" and self.schema_data is not None and self.schema_name:
                     self._body = to_plain(cdr_decoder(self.schema_name, self.schema_data)(self.data))
+                elif self.encoding == "ros1":
+                    self._body = ros1_command(self.schema_name, self.data)
                 else:
                     self._body = None
             except Exception:

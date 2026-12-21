@@ -5,10 +5,10 @@
   bag_dir/                   rosbag2 directory with metadata.yaml: storage mcap or sqlite3, split into
                              several files, file- or message-level zstd compression
   robot.db3                  a single rosbag2 SQLite file without its metadata.yaml
-  robot.bag                  ROS 1 bag (read-only: hashed and timed, never decoded)
+  robot.bag                  ROS 1 bag (read-only: hashed and timed; only motion commands, joystick and wheel odometry are decoded)
 
 Memory: payload messages keep only their content hash and times. Message bytes are kept only for the
-Quaill channels and for topics a profile needs to look inside. A multi-gigabyte bag still means a
+Quaill channels, small motion commands (checks/trace.py) and topics a profile needs to look inside. A multi-gigabyte bag still means a
 multi-million-entry list, so this is "streams the bytes", not yet "constant memory".
 """
 from __future__ import annotations
@@ -19,11 +19,26 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from .checks.motion import measured_motion
+from .checks.trace import may_be_command
 from .mcapio import CHAIN_TOPIC, CONTROL_TOPIC, MAGIC, MSG_DEFS, SESSION_TOPIC, LogFile, Msg, UnreadableLog, message_hash
 
 QUAILL_TOPICS_SET = {CHAIN_TOPIC, CONTROL_TOPIC, SESSION_TOPIC}
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 TYPE_DEFS = {name: text for (name, text) in MSG_DEFS.values()}  # ros2 type name -> ros2msg text (for bags without schema text)
+_SEP = "=" * 80 + "\n"
+_VEC3 = _SEP + "MSG: geometry_msgs/Vector3\nfloat64 x\nfloat64 y\nfloat64 z\n"
+_TWIST = "geometry_msgs/Vector3 linear\ngeometry_msgs/Vector3 angular\n"
+TYPE_DEFS["geometry_msgs/msg/Twist"] = _TWIST + _VEC3  # the standard motion commands and joystick, so command tracing works on sqlite bags too
+TYPE_DEFS["geometry_msgs/msg/TwistStamped"] = (
+    "std_msgs/Header header\ngeometry_msgs/Twist twist\n"
+    + _SEP + "MSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id\n"
+    + _SEP + "MSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n"
+    + _SEP + "MSG: geometry_msgs/Twist\n" + _TWIST + _VEC3
+)
+
+
+TYPE_DEFS["sensor_msgs/msg/Joy"] = "std_msgs/Header header\nfloat32[] axes\nint32[] buttons\n" + _SEP + "MSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id\n" + _SEP + "MSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n"
 
 
 def _keep(keep_data_topics) -> set[str]:
@@ -110,11 +125,12 @@ def _iter_mcap(p: Path, keep: set[str], message_zstd: bool = False):
                     publish_time=message.publish_time,
                     sequence=message.sequence,
                     hash=message_hash(topic, data),
-                    data=data if topic in keep else None,
+                    data=data if topic in keep or may_be_command(channel.message_encoding, schema.name if schema else None, data) else None,
                     encoding=channel.message_encoding,
                     schema_name=schema.name if schema else None,
                     schema_encoding=schema.encoding if schema else None,
                     schema_data=schema.data if schema else None,
+                    motion=measured_motion(channel.message_encoding, schema.name if schema else None, data),
                 )
             )
 
@@ -250,7 +266,7 @@ def _read_rosbag2_dir(p: Path, keep: set[str]) -> LogFile:
                     msgs.append(
                         Msg(
                             topic=topic, log_time=ts, publish_time=ts, sequence=counts[topic], hash=message_hash(topic, data),
-                            data=data if topic in keep else None, encoding=fmt, schema_name=conn.msgtype,
+                            motion=measured_motion(fmt, conn.msgtype, data), data=data if topic in keep or may_be_command(fmt, conn.msgtype, data) else None, encoding=fmt, schema_name=conn.msgtype,
                             schema_encoding="ros2msg" if schema_text else None, schema_data=schema_text.encode() if schema_text else None,
                         )
                     )
@@ -262,7 +278,7 @@ def _read_rosbag2_dir(p: Path, keep: set[str]) -> LogFile:
         return LogFile(
             path=str(p), size=sum(r[2] for r in file_rows), sha256=_combined_sha(file_rows), magic_ok=True, finalized=True, has_summary=True,
             library="rosbag2 sqlite3 storage" + (f" ({distro})" if distro else ""), profile="ros2", messages=msgs, topic_counts=Counter(m.topic for m in msgs),
-            read_error=None, kind=desc + "; no schema text in sqlite bags: only Quaill's own types are decoded", files=file_rows,
+            read_error=None, kind=desc + "; no schema text in sqlite bags: only Quaill's own types, motion commands, joystick and wheel odometry are decoded", files=file_rows,
         )
     raise UnreadableLog(f"unknown rosbag2 storage plugin '{storage}'")
 
@@ -285,7 +301,7 @@ def _read_sqlite_file(p: Path, keep: set[str]) -> LogFile:
             msgs.append(
                 Msg(
                     topic=name, log_time=int(ts), publish_time=int(ts), sequence=counts[name], hash=message_hash(name, data),
-                    data=data if name in keep else None, encoding=fmt or "cdr", schema_name=mtype,
+                    motion=measured_motion(fmt or "cdr", mtype, data), data=data if name in keep or may_be_command(fmt or "cdr", mtype, data) else None, encoding=fmt or "cdr", schema_name=mtype,
                     schema_encoding="ros2msg" if schema_text else None, schema_data=schema_text.encode() if schema_text else None,
                 )
             )
@@ -298,7 +314,7 @@ def _read_sqlite_file(p: Path, keep: set[str]) -> LogFile:
     return LogFile(
         path=str(p), size=size, sha256=sha, magic_ok=True, finalized=True, has_summary=True, library="rosbag2 sqlite3 storage (single file, no metadata.yaml)",
         profile="ros2", messages=msgs, topic_counts=Counter(m.topic for m in msgs), read_error=None,
-        kind="rosbag2 sqlite3 file; no schema text: only Quaill's own types are decoded", files=[(str(p), sha, size)],
+        kind="rosbag2 sqlite3 file; no schema text: only Quaill's own types, motion commands, joystick and wheel odometry are decoded", files=[(str(p), sha, size)],
     )
 
 
@@ -316,7 +332,7 @@ def _read_rosbag1(p: Path, keep: set[str]) -> LogFile:
                 topic = conn.topic
                 data = bytes(raw)
                 counts[topic] += 1
-                msgs.append(Msg(topic=topic, log_time=ts, publish_time=ts, sequence=counts[topic], hash=message_hash(topic, data), data=None, encoding="ros1", schema_name=conn.msgtype))
+                msgs.append(Msg(topic=topic, log_time=ts, publish_time=ts, sequence=counts[topic], hash=message_hash(topic, data), data=data if may_be_command("ros1", conn.msgtype, data) else None, encoding="ros1", schema_name=conn.msgtype, motion=measured_motion("ros1", conn.msgtype, data)))
     except Exception as e:
         raise UnreadableLog(f"not a readable ROS 1 bag: {type(e).__name__}: {e}") from e
     msgs.sort(key=lambda m: m.log_time)

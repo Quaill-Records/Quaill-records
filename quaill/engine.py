@@ -9,6 +9,7 @@ from .chain import ChainResult, load_witness, verify_chain
 from .checks.completeness import CompletenessResult, check_completeness
 from .checks.control import ControlResult, check_control
 from .checks.format import check_format
+from .checks.motion import MotionResult, check_motion
 from .checks.profile import ProfileResult, apply_mapping, check_profile, load_mapping, load_profile
 from .findings import NS, Finding
 from .mcapio import LogFile, UnreadableLog, read_log
@@ -30,12 +31,13 @@ class Report:
     chain: ChainResult | None = None
     control: ControlResult | None = None
     completeness: CompletenessResult | None = None
+    motion: MotionResult | None = None
     profile_result: ProfileResult | None = None
 
     @property
     def findings(self) -> list[Finding]:
         out = list(self.format_findings)
-        for part in (self.chain, self.control, self.completeness, self.profile_result):
+        for part in (self.chain, self.control, self.motion, self.completeness, self.profile_result):
             if part is not None:
                 out.extend(part.findings)
         return out
@@ -64,7 +66,7 @@ class Report:
         if ct is None or not ct.present:
             g["L2 control"] = "NOT ASSESSABLE"
         else:
-            g["L2 control"] = "FAIL" if any(f.severity == "fail" for f in ct.findings) else "PASS"
+            g["L2 control"] = "FAIL" if any(f.severity == "fail" for f in ct.findings) else "PARTIAL" if ct.from_claims else "PASS"
         cp = self.completeness
         g["L2 completeness"] = "FAIL" if cp and any(f.severity == "fail" for f in cp.findings) else "PASS"
         pr = self.profile_result
@@ -100,7 +102,7 @@ def default_pubkey_path(log_path: str) -> str | None:
     return None
 
 
-def run(path: str, profile_name: str | None = "quaill-control", witness_path: str | None = None, gap_seconds: float = 2.0, pubkey_path: str | None = None, tsa_cert_path: str | None = None, mapping_path: str | None = None) -> Report:
+def run(path: str, profile_name: str | None = "quaill-control", witness_path: str | None = None, gap_seconds: float = 2.0, pubkey_path: str | None = None, tsa_cert_path: str | None = None, mapping_path: str | None = None, claims_path: str | None = None) -> Report:
     rep = Report(path=path)
     tsa_cert = None
     if tsa_cert_path:
@@ -155,7 +157,16 @@ def run(path: str, profile_name: str | None = "quaill-control", witness_path: st
     rep.format_findings.extend(check_format(log))
     op_topics = (rep.profile or {}).get("operator_command_topics")
     rep.chain = verify_chain(log, witness, rep.pubkey_path, tsa_cert, op_topics, rep.witness_from_log, rep.pubkey_from_log)
-    rep.control = check_control(log, op_topics, rep.chain.signed_time, rep.chain)
+    claims = None
+    if claims_path:
+        from .claims import ClaimsUnreadable, load_claims
+
+        try:
+            claims = load_claims(claims_path, log.start or 0, log.end or 0)
+        except ClaimsUnreadable as e:  # named by the caller, so it must not end in "meets checks"
+            rep.format_findings.append(Finding("CLAIMS_UNREADABLE", "L2", "fail", f"the account in {claims_path} could not be used: {e}; nothing was held against it"))
+    rep.control = check_control(log, op_topics, rep.chain.signed_time, rep.chain, claims)
+    rep.motion = check_motion(log, rep.chain)
     rep.completeness = check_completeness(log, rep.chain, int(gap_seconds * NS))
     if rep.profile is not None:
         rep.profile_result = check_profile(log, rep.profile)

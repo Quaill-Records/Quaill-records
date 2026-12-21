@@ -14,10 +14,11 @@ python tests/attacks/forgery.py          # ~2 min
 python tests/attacks/forgery2.py         # ~1 min, the second pass (below)
 python tests/attacks/forgery4.py         # ~1 min, files that came with the log (below)
 python tests/attacks/forgery5.py         # ~3 min, sessions, signatures and clock steps as hiding places (below)
+python tests/attacks/forgery6.py         # ~1 min, a hidden human on a topic nobody listed (below)
 python tests/attacks/robustness.py       # ~2 min
 python tests/attacks/receipts_attack.py  # seconds
 python tests/attacks/cli_ux.py           # ~4 min
-python tests/attacks/scale.py            # ~5 min, peaks at 1.4 GB
+python tests/attacks/scale.py            # ~5 min, peaks at 1.7 GB
 ```
 
 Each script writes `results-<name>.json` (one row per attack: `attack`, `expected`, `observed`, `exit`, `verdict`) and prints the same lines; the `*.log` and `results-*.json` files are local output and are gitignored, like `out/`, which holds the generated logs (hundreds of MB). Run the scripts to reproduce them. The scripts never import from `ros2_ws/`; they read and rewrite MCAP files directly (`attacklib.py`) and run the checker in a child process, measuring time and peak memory.
@@ -30,6 +31,7 @@ Each script writes `results-<name>.json` (one row per attack: `attack`, `expecte
 | `forgery2.py` | 34 (17 cases × JSON and CDR) | 29 | 5 | 0 | the third pass: a moved incident instead of a moved human, planted command traffic, a chain split in two by relabeling to hide a cut in the middle, unchained shutdown markers as explanations, a planted report inside a sidecar outage, a constant hidden command |
 | `forgery4.py` | 18 (9 cases × JSON and CDR) | 18 | 0 | 0 | an empty or trimmed witness handed over next to the log, a forger's key file next to the log, the real key file next to a forged log; guards for honest logs with named and found files |
 | `forgery5.py` | 36 (18 cases × JSON and CDR) | 36 | 0 | 0 | a cut hidden behind an unsigned or self-announced new chain session, stripped signatures, a witnessed session the file no longer holds, the human stretch moved in a log whose recorder clock stepped, mode flapping under the distinct-messages bar, commands planted on a never-chained topic, a reporting hole filled with unchained reports; guards for every honest restart, crash and clock-step shape |
+| `forgery6.py` | 33 | 29 | 4 | 0 | a hidden human on a topic with an unlisted name, directly and through delays, relays, echoes and stamped types; honest robots with the same wiring, and an untouched joystick, that must not be accused |
 | `robustness.py` | 117 | 117 | 0 | 0 | empty, truncated and garbage files in every container; malformed chain links, witness files, profiles and mappings; odd flags |
 | `receipts_attack.py` | 14 | 12 | 2 | 0 | real freetsa.org receipt moved, altered, stripped; forged receipts with a self-signed certificate; wrong `--tsa-cert`; rejection status; bogus SignerInfo |
 | `cli_ux.py` | 66 | 66 | 0 | 0 | `who --at` with every malformed time; `verify` on `.`, `D:`, `con`, `nul`, `C:\Windows`; unicode paths on a cp1252 pipe; `--profile`/`--witness`/`--pubkey`/`--tsa-cert` typos; `gen` edge cases; `stamp` against an unreachable authority |
@@ -110,6 +112,17 @@ Each session was checked on its own, and the rules that tie a session to its rec
 
 Guards added with them: the untouched clock-back log stays exit 0 with no `TIME_MOVED`; shifting the tail of a gap log to close the gap is still `TIME_MOVED` (a session without a clock step keeps one offset); a recorder without a key (unsigned chain, nothing announced) stays `UNSIGNED` info; crash, clean-restart and sidecar-restart logs with the witness named stay exit 0 and L1 PASS; the chained hidden-teleop demo is still caught.
 
+## What the sixth pass found (`forgery6.py`), and what was changed
+
+33 rows: 29 OK, 4 DESIGN-GAP.
+
+| Case | Before | After |
+|---|---|---|
+| A human drives while the reports say AUTONOMOUS, on a topic called `/assist/cmd_vel` | exit 0, L2 control PASS: the check only looked at names such as `*teleop*` and `*joy*` | `CONTROL_INCONSISTENT` fail: the checker follows the commands (`quaill/checks/trace.py`), in JSON, CDR and sqlite bags, with a delay, a relay topic, an echo or a stamped type in between |
+| An honest robot with an untouched joystick (`sensor_msgs/Joy`, new header stamp on every message) | `CONTROL_INCONSISTENT` fail: every stamp counted as a new command | exit 0: commands are compared without their timestamps |
+
+Not caught, and the report says why: only a relay topic shared by human and autonomy was recorded (`COMMAND_SOURCE_SHARED`), or the human's commands were mixed with others on the way to the motors (`OPERATOR_INPUT_UNTRACED`). Commands that were only scaled, smoothed or limited are followed by their shape and give a warning (`CONTROL_SUSPECT`); `tests/check_trace.py` counts how often over 240 random simulated drives (none of them real).
+
 ## What stays open (DESIGN-GAP), with the fix each would take
 
 | Attack | What the checker says | Why it is allowed today | Fix |
@@ -136,7 +149,7 @@ Also known, not a suite row: `session_id` is not part of the link hash or signat
 | 30 min | 4 MB | 4.9 s | 3.5 s | 98 MB |
 | 1 h | 8 MB | 5.6 s | 5.2 s | 165 MB |
 | 2 h | 17 MB | 6.5 s | 6.6 s | 297 MB |
-| 10 h | 84 MB | 31.8 s | 30.7 s | 1,388 MB |
+| 10 h (measured again with command tracing, joystick and movement checks) | 84 MB | 62.6 s | 63.5 s | 1,748 MB |
 
 Also in the suite: 5,000 to 40,000 identical chained messages (a parked robot publishing the same command), thousands of edited messages, and a witness with tens of thousands of entries. The identical-message case was quadratic before the fix (row 19 above) and is 1.0 s at 40,000 now (5k 0.5 s, 10k 0.5 s, 20k 0.7 s, 40k 1.0 s). The 19,200-entry witness against the 10-hour log takes 29.6 s (row 20); before the fix it did not finish in 6 minutes. The with-witness and without-witness times are now within a second of each other on every size.
 

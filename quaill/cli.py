@@ -62,7 +62,7 @@ DEMO_CASES = [
 
 
 def cmd_verify(a) -> int:
-    rep = run(a.log, a.profile, a.witness, a.gap_seconds, a.pubkey, a.tsa_cert, a.map)
+    rep = run(a.log, a.profile, a.witness, a.gap_seconds, a.pubkey, a.tsa_cert, a.map, a.claims)
     if a.json:
         print(json.dumps(render_json(rep), indent=2))
     else:
@@ -181,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--pubkey", default=None, help="the device's public key (PEM or hex) to verify link signatures against (default: <log>.pubkey.pem or <bag_dir>/device.pubkey.pem if present; '' for none)")
     v.add_argument("--tsa-cert", default=None, help="the timestamp authority's certificate (PEM or DER) to check RFC 3161 receipts against, instead of the one embedded in each receipt")
     v.add_argument("--map", default=None, help="a JSON file that points the profile's items and events at this fleet's own topics and field names (see quaill/profiles/MAPPING.md)")
+    v.add_argument("--claims", default=None, help="who was driving according to somebody (JSON, CSV or a JSONL event log, see quaill/claims.py), held against the log's own commands")
     v.add_argument("--json", action="store_true", help="print JSON instead of text")
     v.add_argument("--out", default=None, help="also write the JSON report here")
     v.add_argument("--gap-seconds", type=float, default=2.0, help="silence longer than this is a gap (default 2.0)")

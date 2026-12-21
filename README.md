@@ -31,6 +31,27 @@ result   MEETS CHECKS (exit 0)
 
 That is the honest answer for a log that exists today: it is readable, nothing in it says who was in control, and nothing in it can show whether it was changed. "Meets checks" means the built-in checks found nothing wrong, not that the log proves anything.
 
+### Somebody says who was driving? Hold it against the log
+
+An ordinary log does not say who was in control, but a maker, an operator or another tool often does. Give that account to the checker and it compares it with whose commands the motors followed:
+
+```
+$ cat account.csv
+from,to,who
+0:00,1:00,autonomous
+1:00,1:30,human
+1:30,10:00,autonomous
+
+$ quaill verify robot.mcap --profile none --claims account.csv
+  fail  CONTROL_INCONSISTENT  06:00-06:19.80  /assist/cmd_vel is the topic /cmd_vel repeated while a human was reported in control, and /cmd_vel repeated 100 of its commands (95 distinct) again ...
+```
+
+(That is a synthetic log.) No topic names are guessed: the checker learns the human's topic from the stretch the account calls human, then looks for it elsewhere. JSON, CSV and JSONL event logs of control changes are read ([quaill/claims.py](quaill/claims.py)). An account is never believed: it can only be contradicted (FAIL) or not (PARTIAL), never PASS. If it says "autonomous" from start to end there is nothing to learn the human's topic from. One thing still works: a joystick message (`sensor_msgs/Joy`) comes from a device in somebody's hand whatever its topic is called, so when the motor commands follow one stick axis with one scale and one delay for 10 s or more, the report says so (`STICK_FOLLOWED`, or a `CONTROL_SUSPECT` warning against an account that says nobody drove). Otherwise the report lists which topics steered the robot and when (`COMMAND_SOURCES`), and somebody has to say whose they are.
+
+### Did the robot move the way its commands say?
+
+If the log has wheel odometry (`nav_msgs/Odometry`), the checker compares it with the recorded commands and warns when a movement has no command behind it (`MOTION_UNEXPLAINED`). Commands may be missing from the log, or something else moved the robot; the checker does not say which, and never fails a log for it. On one public recording of a mobile robot (Zenodo record 17649537, about 80 s of measured movement in two runs) it reported nothing in the normal run, and in the attacked run it found 2 s of driving for which the log holds no command.
+
 Against a regulator's field list, the same bag gets an inventory of what is missing:
 
 ```
@@ -69,7 +90,7 @@ From a clone of this repository, `pip install -r requirements.txt` and `python -
 python tests/check_hashes.py
 ```
 
-confirms the ROS 2 sidecar and the checker hash identically.
+confirms the ROS 2 sidecar and the checker hash identically. `check_trace.py`, `check_stick.py`, `check_motion.py`, and `check_claims.py` in the same folder test the checks above.
 
 | Command | What it does |
 |---|---|
@@ -77,6 +98,7 @@ confirms the ROS 2 sidecar and the checker hash identically.
 | `quaill verify LOG --profile none` | Built-in checks only. Use this on a bag that has no Quaill channels yet to see what can and cannot be established. |
 | `quaill verify LOG --profile stvfernlv-anlage3` | Check against another rule set. |
 | `quaill verify LOG --json --out report.json` | Machine-readable report. |
+| `quaill verify LOG --claims account.csv` | Hold somebody's account of who was driving against the log's own commands. |
 | `quaill who LOG --at 5:30` | Who was in control at that moment, with the handovers around it. |
 | `quaill gen OUT --defect truncate --encoding cdr --container rosbag2-sqlite` | Write a synthetic log with a planted defect, in a given container. `quaill defects` lists both. |
 | `quaill profiles` | List the rule sets the checker can load. |
@@ -91,14 +113,14 @@ The witness is picked up automatically from `<log>.witness.json`, `<bag_dir>/wit
 |---|---|---|
 | `.mcap` | rosbag2 on Iron and newer (Jazzy, Kilted, Rolling), Foxglove SDK, mcap CLI | JSON or ROS 2 CDR messages; CDR decoded from the `ros2msg` schema text in the file, no ROS install needed |
 | rosbag2 directory, mcap storage | same, as `ros2 bag record` lays it out | split into several files, file-level zstd, chain spans the files |
-| rosbag2 directory, sqlite3 storage | Foxy, Galactic, **Humble** (the LTS most fleets run until 2027) | per-message zstd handled; sqlite bags carry no schema text, so only Quaill's own three types are decoded, everything else is hashed and timed |
+| rosbag2 directory, sqlite3 storage | Foxy, Galactic, **Humble** (the LTS most fleets run until 2027) | per-message zstd handled; sqlite bags carry no schema text, so only Quaill's own three types, motion commands, joystick and wheel odometry are decoded, everything else is hashed and timed |
 | single `.db3` | a sqlite bag file without its `metadata.yaml` | per-message compression detected from the zstd magic |
-| ROS 1 `.bag` | Noetic and older, still common in industry | read-only: hashed and timed; a ROS 1 robot has no Quaill channels, so integrity and control are NOT ASSESSABLE and the report says so |
+| ROS 1 `.bag` | Noetic and older, still common in industry | read-only: hashed and timed, with motion commands, joystick and wheel odometry decoded; a ROS 1 robot has no Quaill channels, so integrity and control are NOT ASSESSABLE without an account of who drove, and the report says so |
 | `*.zstd` | any of the above, compressed as a whole file | decompressed to a temp file |
 
 Not read: PX4 ULog, proprietary formats, protobuf-encoded MCAP (planned: `mcap-protobuf-support`).
 
-Memory: payload messages keep only a hash and times; bytes are kept for the Quaill channels and for topics a profile looks into. A multi-gigabyte bag still means a multi-million-entry list in memory, so this is "streams the bytes", not yet "constant memory". Measured on a laptop with synthetic logs: a 2-hour, 17 MB log verifies in 7 s using 300 MB; a 10-hour, 84 MB log in 32 s using 1.4 GB, with or without a witness. A fleet bag of several gigabytes will not fit yet.
+Memory: payload messages keep only a hash and times; bytes are kept for the Quaill channels, small motion commands and joystick messages, and topics a profile looks into. A multi-gigabyte bag still means a multi-million-entry list in memory, so this is "streams the bytes", not yet "constant memory". Measured on a laptop with synthetic logs: a 2-hour, 17 MB log verifies in 7 s using 300 MB; a 10-hour, 84 MB log in 32 s using 1.4 GB, with or without a witness. A fleet bag of several gigabytes will not fit yet.
 
 ## Levels
 
@@ -106,7 +128,7 @@ Memory: payload messages keep only a hash and times; bytes are kept for the Quai
 |---|---|---|
 | L0 format | Is this a readable log? Can the messages be decoded? | FAIL / UNREADABLE |
 | L1 integrity | Was anything edited or deleted? Was the end cut off? Did the recorder's clock behave? | NOT ASSESSABLE (no chain); PARTIAL (chain intact, no outside witness: none, one found next to the log, or one that does not reach the last session) |
-| L2 control | Who was in control, when did it change, is any stretch unknown? | NOT ASSESSABLE (no control channel) |
+| L2 control | Who was in control, when did it change, is any stretch unknown? | NOT ASSESSABLE (no control channel); PARTIAL (an account given with `--claims`, not contradicted) |
 | L2 completeness | Any gaps or an unexplained ending? | without session markers, gaps are warnings and the ending is "unknown" |
 | profile | Does the log carry the fields a rule set asks for? | NOT RUN |
 
