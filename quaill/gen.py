@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .chain import ChainBuilder
 from .findings import NS, fmt_abs
-from .keys import CRYPTO, Signer
+from .keys import CRYPTO, ED25519, P256, Signer
 from .mcapio import (
     CHAIN_TOPIC,
     CONTROL_TOPIC,
@@ -78,6 +78,13 @@ DELIVERY_DEFECTS = {
 T_MOVE_A, T_MOVE_B = 400.0, 430.0  # where the human stretch lands in the move-human defect
 DEMO_SIGNER = Signer.from_seed(b"quaill demo device key 0001") if CRYPTO else None
 ATTACKER_SIGNER = Signer.from_seed(b"someone without the device key") if CRYPTO else None
+DEMO_SIGNER_P256 = Signer.from_seed(b"quaill demo device key 0001", P256) if CRYPTO else None  # --key-type p256: what a secure element (ATECC608B, OPTIGA, TPM) can sign with
+ATTACKER_SIGNER_P256 = Signer.from_seed(b"someone without the device key", P256) if CRYPTO else None
+
+
+def _attacker_for(signer):
+    """The outsider's key, of the same type as the device key so the forgery looks like the real thing."""
+    return ATTACKER_SIGNER_P256 if signer is not None and getattr(signer, "key_type", ED25519) == P256 else ATTACKER_SIGNER
 T_SIDECAR_DOWN, T_SIDECAR_UP = 200.0, 210.0
 T_LATE = 45.0
 T_HIDDEN_A, T_HIDDEN_B = 360.0, 380.0
@@ -468,7 +475,7 @@ def apply_defect(entries: list[Entry], defect: str | None, start: int, encoder: 
         return rechain(kept, signer) if defect == "delete-rechain" else kept  # the insider has the device key
     if defect == "rechain-nokey":
         # a thorough outsider: make the human disappear completely, then rebuild everything with their own key
-        attacker = ATTACKER_SIGNER
+        attacker = _attacker_for(signer)
         kept = [e for e in entries if not (e.topic == "/teleop/cmd_vel" and T_TAKE <= rel(e) < T_RELEASE)]
         for e in kept:
             if e.topic == CONTROL_TOPIC and T_TAKE <= rel(e) < T_RELEASE:
@@ -496,7 +503,7 @@ def apply_defect(entries: list[Entry], defect: str | None, start: int, encoder: 
         return entries
     if defect in ("truncate", "truncate-nokey"):
         kept = [e for e in entries if rel(e) <= T_TRUNC]
-        forger = signer if defect == "truncate" else ATTACKER_SIGNER  # insider keeps the real key; outsider signs with their own
+        forger = signer if defect == "truncate" else _attacker_for(signer)  # insider keeps the real key; outsider signs with their own
         cb = ChainBuilder(GEN_SESSION, forger)
         cb.prev, cb.seq = kept[-1].link["link"], kept[-1].link["seq"]
         t = kept[-1].t + NS // 5
@@ -667,7 +674,7 @@ def generate_ros1(out: str, duration: float = 60.0, start: int = DEFAULT_START) 
     return {"bag": str(p), "scenario": "ros1-plain", "messages": 2 * n, "description": "plain ROS 1 bag, no Quaill channels"}
 
 
-def generate(out: str, scenario: str = "delivery", defect: str | None = None, witness: bool = True, seed: int = 1, duration: float | None = None, start: int = DEFAULT_START, encoding: str = "json", container: str = "mcap", sign: bool = True) -> dict:
+def generate(out: str, scenario: str = "delivery", defect: str | None = None, witness: bool = True, seed: int = 1, duration: float | None = None, start: int = DEFAULT_START, encoding: str = "json", container: str = "mcap", sign: bool = True, key_type: str = ED25519) -> dict:
     if scenario == "ros1-plain":
         return generate_ros1(out, duration or 60.0, start)
     if scenario not in SCENARIOS:
@@ -678,7 +685,9 @@ def generate(out: str, scenario: str = "delivery", defect: str | None = None, wi
         raise ValueError(f"{scenario} scenario is json-only in this version")
     if duration is None:
         duration = 600.0 if scenario == "delivery" else 300.0
-    signer = DEMO_SIGNER if (sign and CRYPTO) else None
+    if key_type not in (ED25519, P256):
+        raise ValueError(f"unknown key type {key_type}; have {ED25519}, {P256}")
+    signer = (DEMO_SIGNER_P256 if key_type == P256 else DEMO_SIGNER) if (sign and CRYPTO) else None
     pub_hex = signer.pub_hex() if signer else None
     encoder = Encoder(encoding)
     records_fn = {"delivery": delivery_records, "remote-vehicle": vehicle_records, "alks-vehicle": alks_records}[scenario]

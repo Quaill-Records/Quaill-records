@@ -61,8 +61,9 @@ class ChainNode(Node):
         self.declare_parameter("software_version", "unknown")
         self.declare_parameter("session_id", "")
         self.declare_parameter("tsa_url", "")  # optional RFC 3161 timestamp authority, e.g. https://freetsa.org/tsr
-        self.declare_parameter("sign", True)  # sign each link with an Ed25519 device key (needs python3-cryptography)
-        self.declare_parameter("key_path", "")  # PEM private key; default <state_dir>/device.key.pem, generated on first run
+        self.declare_parameter("sign", True)  # sign each link with a device key (needs python3-cryptography)
+        self.declare_parameter("key_path", "")  # PEM private key (Ed25519 or P-256); default <state_dir>/device.key.pem, generated on first run
+        self.declare_parameter("key_type", "ed25519")  # type of a key generated on first run: ed25519 or p256; an existing key file keeps its own type
 
         self.topics = list(self.get_parameter("topics").value)
         if self.get_parameter("chain_quaill_topics").value:
@@ -84,12 +85,13 @@ class ChainNode(Node):
         self.witness_entries: list[dict] = []
         self.subscribed: dict[str, object] = {}
         self.key = None
+        self.key_type = ""
         self.key_id = ""
         self.pub_hex = ""
         self._closing = False
         self._marker_pending = False
         if bool(self.get_parameter("sign").value):
-            self._load_or_create_key(str(self.get_parameter("key_path").value) or str(self.state_dir / "device.key.pem"))
+            self._load_or_create_key(str(self.get_parameter("key_path").value) or str(self.state_dir / "device.key.pem"), str(self.get_parameter("key_type").value))
 
         reliable = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1000, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
         latched = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -103,31 +105,58 @@ class ChainNode(Node):
         self.get_logger().info(f"quaill_chain session {self.session_id}; chaining {self.topics}{' + discovered topics' if self.discover else ''}")
 
     # ---- device key ----
-    def _load_or_create_key(self, path: str) -> None:
-        """Ed25519 device key. The private key should live where the log does NOT (TPM, secure element, or at
-        least a different host); a key file next to the bag only proves self-consistency."""
+    def _load_or_create_key(self, path: str, key_type: str = "ed25519") -> None:
+        """Ed25519 or ECDSA P-256 device key (see quaill/keys.py for the formats the checker accepts). The private
+        key should live where the log does NOT (TPM, secure element, or at least a different host); a key file next
+        to the bag only proves self-consistency."""
         try:
             import hashlib
 
-            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
         except Exception as e:
             self.get_logger().warning(f"signing disabled: python3-cryptography not available ({e})")
             return
         p = Path(path).expanduser()
         if p.is_file():
             key = serialization.load_pem_private_key(p.read_bytes(), password=None)
-        else:
+        elif key_type == "p256":
+            key = ec.generate_private_key(ec.SECP256R1())
+        elif key_type == "ed25519":
             key = Ed25519PrivateKey.generate()
+        else:
+            self.get_logger().error(f"signing disabled: unknown key_type {key_type!r} (ed25519 or p256)")
+            return
+        if not p.is_file():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
             self.get_logger().warning(f"generated a new device key at {p}; back it up and keep it off the log host")
-        pub_raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        if isinstance(key, Ed25519PrivateKey):
+            self.key_type = "ed25519"
+            pub_raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            self._sign = key.sign
+        elif isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1):
+            self.key_type = "p256"
+            pub_raw = key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)  # key_id is over these 65 bytes
+            n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+            def _sign(msg: bytes) -> bytes:  # 64-byte r||s, low-S: the only form the checker accepts
+                r, s = decode_dss_signature(key.sign(msg, ec.ECDSA(hashes.SHA256())))
+                if s > n // 2:
+                    s = n - s
+                return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+            self._sign = _sign
+        else:
+            self.get_logger().error(f"signing disabled: {p} is neither an Ed25519 nor a P-256 private key")
+            return
         (p.parent / "device.pubkey.pem").write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         self.key = key
         self.pub_hex = pub_raw.hex()
         self.key_id = hashlib.sha256(pub_raw).hexdigest()[:16]
-        self.get_logger().info(f"signing links with device key {self.key_id}; public key at {p.parent / 'device.pubkey.pem'}")
+        self.get_logger().info(f"signing links with {self.key_type} device key {self.key_id}; public key at {p.parent / 'device.pubkey.pem'}")
 
     # ---- session markers ----
     def _session_msg(self, event: str, prev_session_id: str = "", note: str = "") -> SessionEvent:
@@ -232,7 +261,7 @@ class ChainNode(Node):
         m.recv_time = recv
         if self.key is not None:
             m.key_id = self.key_id
-            m.sig = self.key.sign(bytes.fromhex(link)).hex()
+            m.sig = self._sign(bytes.fromhex(link)).hex()
         self.pub_chain.publish(m)
         self.prev = link
         self.head_recv = recv

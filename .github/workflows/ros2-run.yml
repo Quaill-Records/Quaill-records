@@ -56,7 +56,7 @@ jobs:
         run: |
           "$HOME/qenv/bin/quaill" demo demo-logs | tail -n 3
           "$HOME/qenv/bin/python" tests/check_hashes.py
-          for t in receipts trace motion claims stick; do "$HOME/qenv/bin/python" "tests/check_$t.py"; done
+          for t in receipts trace motion claims stick p256; do "$HOME/qenv/bin/python" "tests/check_$t.py"; done
 
       - name: A stop signal must not cut a chain link in half
         shell: bash

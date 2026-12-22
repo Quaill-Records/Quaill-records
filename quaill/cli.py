@@ -83,7 +83,7 @@ def cmd_who(a) -> int:
 
 
 def cmd_gen(a) -> int:
-    info = generate(a.out, a.scenario, a.defect, not a.no_witness, a.seed, a.duration, encoding=a.encoding, container=a.container, sign=not a.no_sign)
+    info = generate(a.out, a.scenario, a.defect, not a.no_witness, a.seed, a.duration, encoding=a.encoding, container=a.container, sign=not a.no_sign, key_type=a.key_type)
     print(json.dumps(info, indent=2))
     return 0
 
@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("log", help="robot.mcap | bag_dir/ | robot.db3 | robot.bag | *.zstd")
     v.add_argument("--profile", default="quaill-control", help="profile name or path; 'none' for built-in checks only")
     v.add_argument("--witness", default=None, help="witness file, or a directory of per-session witness files (default: <log>.witness.json, <bag_dir>/witness.json or <bag_dir>/witness/ if present; '' for none)")
-    v.add_argument("--pubkey", default=None, help="the device's public key (PEM or hex) to verify link signatures against (default: <log>.pubkey.pem or <bag_dir>/device.pubkey.pem if present; '' for none)")
+    v.add_argument("--pubkey", default=None, help="the device's public key to check link signatures against: Ed25519 or ECDSA P-256, as PEM or hex (the type is read from the key) (default: <log>.pubkey.pem or <bag_dir>/device.pubkey.pem if present; '' for none)")
     v.add_argument("--tsa-cert", default=None, help="the timestamp authority's certificate (PEM or DER) to check RFC 3161 receipts against, instead of the one embedded in each receipt")
     v.add_argument("--map", default=None, help="a JSON file that points the profile's items and events at this fleet's own topics and field names (see quaill/profiles/MAPPING.md)")
     v.add_argument("--claims", default=None, help="who was driving according to somebody (JSON, CSV or a JSONL event log, see quaill/claims.py), held against the log's own commands")
@@ -204,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--encoding", default="json", choices=["json", "cdr"], help="cdr writes real ros2msg schemas and CDR bytes like rosbag2 (delivery scenario only)")
     g.add_argument("--container", default="mcap", choices=sorted(CONTAINERS), help="see 'quaill defects' for descriptions")
     g.add_argument("--no-sign", action="store_true", help="do not sign links with the demo device key")
+    g.add_argument("--key-type", default="ed25519", choices=["ed25519", "p256"], help="type of the demo device key: ed25519 (default) or p256 (ECDSA P-256, what secure elements and TPMs sign with)")
     g.set_defaults(fn=cmd_gen)
 
     d = sub.add_parser("demo", help="generate every test case and check each one")

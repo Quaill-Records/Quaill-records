@@ -163,7 +163,9 @@ def _announced_keys(log: LogFile, segs: list[Segment] | None = None) -> dict[str
 
 
 def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None, F: list[Finding], start: int, trusted_from_log: bool = False) -> None:
-    """Checks link signatures. trusted_pub: path to a public key the caller trusts (PEM or hex), or None."""
+    """Checks link signatures. trusted_pub: path to a public key the caller trusts (PEM or hex), or None. Ed25519 and
+    ECDSA P-256 keys are both accepted; the type comes from the key itself (quaill/keys.py), so one chain signed by
+    keys of two types has two key ids and is caught as KEY_CHANGED like any other key change."""
     from .keys import CRYPTO, Verifier, key_id
 
     signed = [d for s in segs for d in s.links if d.get("sig")]
@@ -250,7 +252,7 @@ def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None
         elif trusted_from_log and verifier is trusted:
             F.append(Finding("SIGNED_ANNOUNCED", "L1", "info", f"session {s.session_id or '?'}: all {len(sig_links)} links verify against key {kid} from the key file found next to the log; whoever handed over the log supplied that file, so this only shows the chain is self-consistent: give the device's public key from a source the log's holder does not control (--pubkey) to confirm it"))
         elif source.startswith("the supplied"):
-            F.append(Finding("SIGNED_TRUSTED", "L1", "info", f"session {s.session_id or '?'}: all {len(sig_links)} links signed by device key {kid}, verified against the supplied public key"))
+            F.append(Finding("SIGNED_TRUSTED", "L1", "info", f"session {s.session_id or '?'}: all {len(sig_links)} links signed by device key {kid}{verifier.label}, verified against the supplied public key"))
         else:
             F.append(Finding("SIGNED_ANNOUNCED", "L1", "info", f"session {s.session_id or '?'}: all {len(sig_links)} links verify against key {kid} announced inside the bag; a rebuilt chain could announce its own key, so supply the device's public key (--pubkey) or a witness to confirm it"))
     # One recorder keeps its key across restarts. A session that is unsigned next to a signed one, or signed by another

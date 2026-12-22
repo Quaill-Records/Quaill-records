@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from ..claims import WHO
 from ..findings import NS, Finding, fmt_rel
 from ..mcapio import CONTROL_TOPIC, HUMAN_MODES, MODE_NAMES, QUAILL_TOPICS, LogFile
-from .stick import follow_stick, stick_topics
+from .stick import follow_stick, stick_timed, stick_timing, stick_topics
 from .trace import content_key, find_shape, learn_shape, learn_sources, switching, trace_commands
 
 # Topics that carry a human's commands. A profile can override; these are the usual ROS names.
@@ -137,8 +137,15 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
         name_sources(tr)
         for topic, stick in stick_topics(log.messages, T, unseen).items():
             hit = follow_stick(stick, tr, [(start, end)])
+            if not hit:
+                timed = stick_timed(stick, tr, [(start, end)])
+                if timed and timed[3]:
+                    F.append(Finding("STICK_TIMED", "L2", "info", f"the commands on {timed[0]} were made by the joystick on {topic} between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in timed[3][:8])}: their changes came within 2 ms after a stick message ({timed[1]:.0%}, against {timed[2]:.0%} when moved by a few ms). Whoever held that stick was driving then"))
             if hit:
-                F.append(Finding("STICK_FOLLOWED", "L2", "info", f"{hit[0]} followed the joystick on {topic} between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b in hit[1][:8])}: whoever held that stick was driving then"))
+                verdict, via, share, chance = stick_timing(stick, tr, hit[1])
+                how = {"caused": f": whoever held that stick was driving then (the commands on {via} came within 2 ms of its messages, {share:.0%} against {chance:.0%} when moved by a few ms)",
+                       "not shown": ": probably whoever held that stick was driving then; the commands' timing does not confirm it (a teleop node on its own timer, or somebody copying the robot)"}.get(verdict, ": whoever held that stick was driving then")
+                F.append(Finding("STICK_FOLLOWED", "L2", "info", f"{hit[0]} followed the joystick on {topic} between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b in hit[1][:8])}{how}"))
         return r
     def timeline() -> list[Segment]:
         reports.sort(key=lambda x: x[0])
@@ -268,13 +275,30 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
         if topic in r.operator_topics:
             continue  # looked at above
         hit = follow_stick(stick, tr, other)
-        for a, b in hit[1] if hit else ():
+        if not hit:
+            timed = stick_timed(stick, tr, other)
+            for a, b, n in timed[3] if timed else ():
+                F.append(
+                    Finding(
+                        "CONTROL_SUSPECT",
+                        "L2",
+                        "warn",
+                        f"between {fmt_rel(a, start)} and {fmt_rel(b, start)}, while control was reported as not human, {n} changes of the commands on {timed[0]} came within 2 ms after a message from the joystick on {topic}: the stick made them ({timed[1]:.0%} of that topic's changes in such stretches sit that close, against {timed[2]:.0%} when moved by a few ms), and they moved the way the stick moved. Somebody holding that stick was driving, or software was publishing joystick messages. Less likely but possible on an honest robot: a node that re-sends a command nobody recorded each time a joystick message arrives, or one driver thread reading the joystick and a sensor the planner reacts to. Look at this stretch",
+                        a,
+                        b,
+                    )
+                )
+            continue
+        verdict, via, share, chance = stick_timing(stick, tr, hit[1])
+        why = {"caused": f"and the commands were timed by it: {share:.0%} of the changes on {via} came within 2 ms after a stick message, against {chance:.0%} when moved by a few ms, so the stick made them",
+               "not shown": f"but the commands' timing does not show that the stick made them ({share:.0%} within 2 ms of a stick message, {chance:.0%} when moved by a few ms): a teleop node sending on its own timer looks like this, and so does somebody copying the robot on a stick that is not hooked up"}.get(verdict, "(the timing could not tell whether the stick made the commands)")
+        for a, b in hit[1]:
             F.append(
                 Finding(
                     "CONTROL_SUSPECT",
                     "L2",
                     "warn",
-                    f"{hit[0]} followed the joystick on {topic} between {fmt_rel(a, start)} and {fmt_rel(b, start)} (one axis, one scale, one delay) while control was reported as not human: somebody holding that stick was driving, or software was publishing joystick messages. Look at this stretch",
+                    f"{hit[0]} followed the joystick on {topic} between {fmt_rel(a, start)} and {fmt_rel(b, start)} (one axis, one scale, one delay) while control was reported as not human, {why}. Somebody holding that stick was driving, or software was publishing joystick messages. Look at this stretch",
                     a,
                     b,
                 )
