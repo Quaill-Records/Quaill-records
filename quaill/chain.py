@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .findings import NS, Finding, fmt_rel
+from .findings import NS, Finding, fmt_abs, fmt_dur, fmt_rel
 from .mcapio import CHAIN_TOPIC, CONTROL_TOPIC, GENESIS, SESSION_TOPIC, LogFile, Msg, link_hash, message_hash
 from .receipts import ReceiptResult
 from .receipts import verify as verify_receipt
@@ -32,6 +32,9 @@ ANCHOR_TOLERANCE = 2 * NS  # how far a duplicate may sit from where the recorder
 START_JITTER = NS // 4  # a restarted recorder chains nothing before its START; this only absorbs delivery jitter into the bag
 DISCOVERY_TOLERANCE = 5 * NS  # rosbag2 subscribes to a topic a moment after it appears (longer on a loaded CI runner); the sidecar may chain a few messages first
 MOVE_TOLERANCE = 2 * NS  # a message may sit this far in bag time from where its signed recv_time places it (two subscribers on one host; the same bound as ANCHOR_TOLERANCE, which real CI bags stay inside)
+LATE_START = 10 * NS  # a beginning shorter than this that isn't in the file is what `ros2 bag record` leaves out when both are started together
+UNSEEN_TAIL = 60 * NS  # the recorder writes a witness head every 10 s; more than this without one, and the witness doesn't speak for the end
+LATE_RECEIPT = 3600 * NS  # an outside stamp this long after the message it is for says little about the time in between
 NOT_EXPECTED_CHAINED = {"/rosout", "/parameter_events"}  # ROS plumbing that nobody chains
 DEFAULT_OPERATOR_PATTERNS = ["*teleop*", "*joy*", "*remote*", "*manual*", "*operator*"]  # topics that carry a human's commands (checks/control.py uses the same list)
 
@@ -86,6 +89,7 @@ class ChainResult:
     witnessed_through_seq: int | None = None  # in the last segment
     witnessed_through_time: int | None = None
     truncated: bool = False
+    open_points: list[str] = field(default_factory=list)  # what stays open although nothing failed: no L1 PASS while there is one
     receipts: list[dict] = field(default_factory=list)  # one per witness head that carries an RFC 3161 receipt
     findings: list[Finding] = field(default_factory=list)
 
@@ -137,6 +141,13 @@ def load_witness(path: str | None) -> dict | None:
     if p.is_dir() and not entries:
         raise ValueError(f"no witness files with entries in {p}")
     return {"entries": entries, "files": [str(f) for f in files]}
+
+
+def _missing_before(s: Segment) -> tuple[int, bool]:
+    """(links of this session before the first one in the file, was that more than the usual late start?). The numbers are
+    signed, so it goes by them: more links than the file holds for its first LATE_START"""
+    n, t0 = s.links[0]["seq"] - 1, s.links[0]["recv_time"]
+    return n, n > sum(1 for d in s.links if d["recv_time"] - t0 <= LATE_START)
 
 
 def _span(times: list[int], start: int) -> str:
@@ -288,6 +299,20 @@ def verify_signatures(log: LogFile, segs: list[Segment], trusted_pub: str | None
         )
 
 
+def _placed_before(s: Segment, first: int, at: int) -> dict[int, int]:
+    """seq -> file time, for the links before the session's first message that is in the file. Counted back from that message
+    by the signed times; a step back of the recorder's clock counts as no time."""
+    out, later = {}, None
+    for d in reversed(s.links):
+        if d["seq"] > first:
+            continue
+        if later is not None:
+            at -= max(0, later - d["recv_time"])
+            out[d["seq"]] = at
+        later = d["recv_time"]
+    return out
+
+
 def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = None, tsa_cert=None, operator_patterns: list[str] | None = None, witness_from_log: bool = False, pubkey_from_log: bool = False) -> ChainResult:
     r = ChainResult()
     F = r.findings
@@ -332,6 +357,8 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
     segs.sort(key=lambda s: min(d["recv_time"] for d in s.links))
     r.segments = segs
     r.links = [d for s in segs for d in s.links]
+    if _missing_before(segs[0])[1]:
+        r.open_points.append("the beginning is not in the file")
     if len(segs) > 1:
         F.append(Finding("CHAIN_RESTART", "L1", "info", f"{len(segs)} recorder sessions in this log (" + ", ".join(f"{s.session_id or '?'} from {fmt_rel(s.links[0]['recv_time'], start)}" for s in segs) + "); each chain is checked on its own"))
 
@@ -356,6 +383,20 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
                     "fail",
                     f"session {s.session_id or '?'} begins at link {first['seq']} ({fmt_rel(first['recv_time'], start)}), above link {segs[k - 1].links[-1]['seq']} where the session before it stopped; "
                     "a restarted recorder counts from 1 again, so this is one chain whose session id was changed part-way, which can hide a cut",
+                    first["recv_time"],
+                    first["recv_time"],
+                )
+            )
+        elif k > 0 and _missing_before(s)[1]:  # the bag was running: it can miss the first moments of a new recorder, not minutes
+            prev_seq, prev_link = first["seq"] - 1, first["prev"]
+            breaks += 1
+            F.append(
+                Finding(
+                    "CHAIN_BROKEN",
+                    "L1",
+                    "fail",
+                    f"session {s.session_id or '?'} began in the middle of this file, and its links 1-{first['seq'] - 1} are not in it: more than a bag misses while it finds a restarted recorder. "
+                    "Either they were removed, or the bag lost them (a stalled disk, a very slow start)",
                     first["recv_time"],
                     first["recv_time"],
                 )
@@ -418,6 +459,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
     missing: list[dict] = []
     order_viol = 0
     max_skew = 0
+    shifts: list[int] = []  # file time minus signed time, every message
     all_offsets: list[int] = []  # log_time - recv_time over every paired link: how the recorder's clock maps onto the bag's
     start_at: dict[str, int] = {}
     for m in log.by_topic(SESSION_TOPIC):
@@ -528,6 +570,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
         #     runs on), so it still disagrees with the stretch it sits in.
         if offsets:
             all_offsets.extend(offsets)
+            shifts.extend(offsets)
             idx = [i for i in range(n) if paired[i] is not None]  # seq order
             runs: list[list[int]] = [idx]
             if s.session_id in jumped:
@@ -548,6 +591,11 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
                     r.signed_time[id(m)] = st
                     if abs(m.log_time - st) > MOVE_TOLERANCE:
                         moved_msgs.append((m, m.log_time - st))
+    if shifts and abs(shift := sorted(shifts)[len(shifts) // 2]) > SKEW_TOLERANCE:
+        r.open_points.append("the file's times are not the signed ones")
+        a, b = r.links[0]["recv_time"], r.last_time
+        F.append(Finding("TIMES_SHIFTED", "L1", "warn", f"all times in the file are {fmt_dur(abs(shift))} {'later' if shift > 0 else 'earlier'} than the recorder's signed ones, which run from {fmt_abs(a)} to {fmt_abs(b)}. "
+                         "Go by the signed ones for the date and the hour. Either two computers with different clocks recorded this, or one of them ran on simulated time, or the times in the file were changed"))
     r.matched_ids = set(taken)
     r.chained_topics = {d["topic"] for d in r.links}
     uncovered = [m for ms in pool.values() for m in ms if id(m) not in taken]
@@ -600,8 +648,11 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
             if (s.session_id, d["seq"]) in r.matched_time:
                 first_seq.setdefault(s.session_id, d["seq"])
                 first_recv.setdefault((s.session_id, d["topic"]), d["recv_time"])
+    # When was the bag running already? From its first message that isn't a session marker (those are latched, and reach a bag late).
+    running = min((r.signed_time.get(id(m), m.log_time) for m in log.messages if m.topic not in (SESSION_TOPIC, CHAIN_TOPIC)), default=start)
     for s in segs:
         matched_seqs = sorted(seq for (sid, seq) in r.matched_time if sid == s.session_id)
+        placed = _placed_before(s, matched_seqs[0], r.matched_time[(s.session_id, matched_seqs[0])]) if matched_seqs else {}
         for d in missing:
             if d["session_id"] != s.session_id:
                 continue
@@ -620,7 +671,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
                 edited.append((d, cand))
                 continue
             fs = first_seq.get(s.session_id)
-            if fs is not None and d["seq"] < fs:
+            if fs is not None and d["seq"] < fs and placed.get(d["seq"], running) <= running + DISCOVERY_TOLERANCE:
                 before_start.append(d)
                 continue
             fr = first_recv.get((s.session_id, d["topic"]))
@@ -629,6 +680,21 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
             else:
                 deleted.append(d)
     unchained = [m for m in uncovered if id(m) not in consumed]
+    # The first links of a restarted recorder may be missing, but the bag was running, so their messages must be here.
+    for before, s in zip(segs, segs[1:]):
+        n = s.links[0]["seq"] - 1
+        ends = [t for (sid, _), t in r.matched_time.items() if sid == before.session_id]
+        begins = [t for (sid, _), t in r.matched_time.items() if sid == s.session_id]
+        if n and ends and begins:
+            # The count below can be filled up with messages from the recorder's down time, and its start marker has no link: numbers alone can't settle it.
+            r.open_points.append(f"the first {n} link(s) of the recorder restarted before {fmt_rel(min(begins), start)} are not in the file")
+            here = sum(1 for m in unchained if max(ends) - ORDER_TOLERANCE <= m.log_time <= min(begins) + ORDER_TOLERANCE)
+            if here < 0.9 * n - 5:
+                F.append(Finding("MESSAGE_MISSING", "L1", "fail", f"session {s.session_id or '?'} numbered {n} message(s) before its first link in this file, and only {here} message(s) without a link are here from that time: the others were deleted, or never recorded by the bag", max(ends), min(begins)))
+    if before_start and before_start[0]["session_id"] == segs[0].session_id and "the beginning is not in the file" not in r.open_points:
+        t0 = next(d["recv_time"] for d in segs[0].links if d["seq"] == first_seq[segs[0].session_id])
+        if len(before_start) > sum(1 for d in segs[0].links if 0 <= d["recv_time"] - t0 <= LATE_START):
+            r.open_points.append("the beginning is not in the file")
 
     by_topic: dict[str, list] = defaultdict(list)
     for d, m in edited:
@@ -764,6 +830,8 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
         if d is None:
             if seq < seg.links[0]["seq"]:
                 heads_before[seg.session_id] += 1
+                if seg is segs[0] and e.get("recv_time") is not None and seg.links[0]["recv_time"] - e["recv_time"] > LATE_START and "the beginning is not in the file" not in r.open_points:
+                    r.open_points.append("the beginning is not in the file")
             elif seq > seg.last["seq"]:
                 if seg.session_id not in reported_trunc:
                     reported_trunc.add(seg.session_id)
@@ -899,6 +967,19 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
                     e.get("recv_time"),
                 )
             )
+            late = int(res.gen_time.timestamp()) * NS - int(e["recv_time"]) if res.gen_time and e.get("recv_time") is not None else 0
+            if abs(late) > LATE_RECEIPT:
+                F.append(
+                    Finding(
+                        "RECEIPT_LATE" if late > 0 else "RECEIPT_EARLY",
+                        "L1",
+                        "warn",
+                        f"the receipt for chain link {seq} was given {fmt_dur(abs(late))} {'after' if late > 0 else 'before'} the time the recorder signed for that link. "
+                        + ("It shows that the chain existed by then, not that it was written while the robot drove: whoever holds the device key had that long to make another one. Stamping a log afterwards, or a robot without a network, looks the same" if late > 0 else "The recorder's clock was ahead, or its times were made up"),
+                        e.get("recv_time"),
+                        e.get("recv_time"),
+                    )
+                )
         elif valid:
             F.append(Finding("RECEIPT_VALID", "L1", "info", f"{valid} of {n_rcpt} witness head(s) carry a valid RFC 3161 receipt, none of them for this file's last session"))
         if unverified:
@@ -916,12 +997,16 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
     elif r.witnessed_through_seq is None and not r.truncated:
         F.append(Finding("UNWITNESSED", "L1", "warn", "witness supplied, but none of its entries match the last session in this log; the end cannot be confirmed"))
     elif r.witnessed_through_seq is not None and not r.truncated and r.witnessed_through_seq < r.last_seq:
+        unseen = r.last_time - next(d["recv_time"] for d in segs[-1].links if d["seq"] == r.witnessed_through_seq)
+        if unseen > UNSEEN_TAIL:
+            r.open_points.append(f"no witness for the last {fmt_dur(unseen)}")
         F.append(
             Finding(
                 "UNWITNESSED_TAIL",
                 "L1",
-                "info",
-                f"messages after {fmt_rel(r.witnessed_through_time, start)} (links {r.witnessed_through_seq + 1}-{r.last_seq}) are chained but no witness has seen them",
+                "warn" if unseen > UNSEEN_TAIL else "info",
+                f"messages after {fmt_rel(r.witnessed_through_time, start)} (links {r.witnessed_through_seq + 1}-{r.last_seq}) are chained but no witness has seen them"
+                + (": whoever holds the device key could have written them afterwards. A robot without a network looks the same" if unseen > UNSEEN_TAIL else ""),
                 r.witnessed_through_time,
                 r.last_time,
             )

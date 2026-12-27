@@ -1,7 +1,7 @@
 quaill_chain:
   ros__parameters:
     topics: ["/cmd_vel", "/odom", "/auto/cmd_vel", "/teleop/cmd_vel"]
-    chain_quaill_topics: true     # also chain /quaill/control_mode and /quaill/session
+    chain_quaill_topics: true     # also chain /quaill/control_mode, /quaill/session and /quaill/sources
     discover: false               # true: chain every topic seen (except /quaill/chain, /rosout, /parameter_events)
     state_dir: "~/.quaill"        # session.json (crash detection) and witness.json live here
     witness_every_s: 10.0

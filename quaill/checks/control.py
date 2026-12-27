@@ -9,18 +9,104 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import statistics
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 
 from ..claims import WHO
 from ..findings import NS, Finding, fmt_rel
 from ..mcapio import CONTROL_TOPIC, HUMAN_MODES, MODE_NAMES, QUAILL_TOPICS, LogFile
+from .heeded import heeded, known, no_joystick, only_speed
+from .leadarm import arm_commands, arm_rows, held_arms
+from .leadarm import spans as arm_spans
+from .seams import planned
+from .stickblend import blended
+from .stickfed import fed
+from .stickmotor import motor_topics, stick_moved
+from .stickmotor import motors as follows_stick
+from .stickgrid import ONE_GRID, grid_stretches
+from .stickpush import pushed, repeats
 from .stick import follow_stick, stick_timed, stick_timing, stick_topics
-from .trace import content_key, find_shape, learn_shape, learn_sources, switching, trace_commands
+from .trace import EDGE_NS, content_key, find_shape, learn_shape, learn_sources, moving_runs, switching, trace_commands, with_motors
 
 # Topics that carry a human's commands. A profile can override; these are the usual ROS names.
 DEFAULT_OPERATOR_PATTERNS = ["*teleop*", "*joy*", "*remote*", "*manual*", "*operator*"]
 CLAIM_SLACK_NS = 5 * NS
+TOUCHED = 0.05  # of an axis' range: further from its rest than an untouched stick drifts
+FEW_REPORTS_NS = 10 * NS  # how long one or two mode reports are believed
 MIN_DISTINCT_OPERATOR_MSGS = 5  # a parked joystick repeats one message; a human produces many different ones
+
+
+def fed_words(stick: str, taps) -> str:
+    topic, share, moved, _ = taps
+    return f"{topic} is made by the joystick on {stick}: over the whole log the same stick position gives the same command in {share:.0%} of comparisons ({moved:.0%} with the stick moved in time)"
+
+
+
+def push_words(stick: str, hit) -> str:
+    topic, (seen, began, ways, agree), _ = hit
+    return f"{topic} is made by the joystick on {stick}: over the whole log at least 95% of its movement is around pushes of that stick and starts with one, {began} of {seen} pushes started it, and {agree} of {ways} times it went the way the stick was pushed"
+
+
+def blend_words(stick: str, mix) -> str:
+    topic, other, share, _ = mix
+    return f"{topic} is {share:.0%} of {other} while the joystick on {stick} rests, and when it is pushed the rest of {topic} goes with the stick: the robot adds a person's commands to its own"
+
+
+def step_words(topic: str, steps) -> str:
+    if len(steps) > 3:
+        return f"{topic} looks driven by hand: {steps[3]}"
+    return f"the speeds on {topic} are evenly spaced ({steps[1]} of {steps[2]} different values), as many steps as a gamepad's stick has and shifted the way its dead zone shifts them. A planner's numbers normally have no such steps"
+
+
+DOUBT = {
+    "another": "the commands on {topic} were made by the joystick messages on {stick}, but {other} sent different commands at the same time, and {why}",
+    "unseen": "the commands on {topic} look made with a joystick that isn't in this log, but {other} sent different commands at the same time, and {why}",
+    "unmatched": "the joystick on {stick} was moved, and no command in this log could be matched to it: the robot ignored it, or the commands were changed too much on the way, for example by a slow acceleration limit",
+    "speed": "the one trigger that moves on {stick} made the commands on {topic} larger and smaller, while they turned both ways: a person may have limited the speed, and something else chose the direction",
+    "program": "the commands on {topic} go with the joystick-type messages on {stick}, but those have no buttons and never rest in one place. A program's own numbers often look like that, and a joystick rarely does. Ask what publishes {stick}",
+    "name": "{topic} is the only topic with drive commands, and its name is one that people use for a person's commands. A name alone doesn't show who sent them",
+    "steps": "the speeds on {topic} are evenly spaced from the lowest, below zero, to the highest: software that picks from a list of about 256 speeds, as some learned policies do, looks like that. A gamepad can, but its dead zone nearly always shifts the two directions apart",
+}
+
+
+@dataclass
+class Doubt:
+    """something looks like a person, and the log doesn't show whether it drove the robot"""
+    t_start: int
+    t_end: int
+    kind: str  # of DOUBT
+    topic: str
+    stick: str = ""
+    words: str = ""
+
+
+def merge(cuts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for a, b in sorted(cuts):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(b, out[-1][1]))
+        else:
+            out.append((a, b))
+    return out
+
+
+def held_words(h: dict) -> str:
+    how = "that arm's own motors were not moving it, while the robot's did the work" if not h["commands"] else f"{h['copied']:.0%} of the changed commands on {h['commands']} are its readings to the last digit" if h["copied"] >= 0.5 else f"the commands on {h['commands']} carry its sensor jitter"
+    return f"{h['robot']} repeats the motion of a second measured arm, {h['arm']}, {h['lag_s'] * 1000:.0f} ms later, and {how}"
+
+
+def repeat_words(stick: str, hit) -> str:
+    topic, late, share = hit
+    return f"the joystick messages on {stick} hold the same numbers as commands sent on {topic} {late * 1000:.0f} ms EARLIER ({share:.0%} of them). A hand cannot do that. Either software shows the robot's own commands as a joystick, or the joystick recording is late: a wrong clock, or times that were changed. If it is late, that stick made the commands. Ask what publishes {stick}"
+
+
+def planned_arms(joints: dict, arms: list[str]) -> list[dict]:
+    out = [{"topic": t, **p} for t in arms if (p := planned([(row[0], row[1]) for row in joints[t]]))]
+    return sorted(out, key=lambda p: (-p["sure"], p["topic"]))
+
+
+def planned_words(p: dict) -> str:
+    return f"the motion on {p['topic']} jolts every {p['steps']} messages ({p['seconds']:.2g} s), over and over. Software that plans several steps at once does that, and no recording of a person did so far"
 
 
 @dataclass
@@ -58,6 +144,16 @@ class ControlResult:
     operator_topics: list[str] = field(default_factory=list)
     traced_operator_topics: list[str] = field(default_factory=list)  # found by following the commands, not by name
     from_claims: bool = False  # the timeline is somebody's account, not the log's
+    # (start, end, command topic, "stick" | "shared" | "steps", joystick topic or ""): when a person seems to have driven, from the commands alone
+    driven: list[tuple[int, int, str, str, str]] = field(default_factory=list)
+    operator_cuts: list[tuple[int, int]] = field(default_factory=list)  # when messages on a person's command topics came while the report said software
+    arms: list[str] = field(default_factory=list)  # topics of a moving arm
+    planned: list[dict] = field(default_factory=list)  # arm topics whose motion was worked out in pieces of a fixed length (seams.py): {"topic", "steps", "seconds", "sure", "with", "without"}
+    wheels: bool = False  # drive commands moved the robot
+    stick_loose: list[tuple[int, int, str]] = field(default_factory=list)  # (start, end, topic): a joystick was moved, and no command in the log could be matched to it
+    seconded: bool = False  # while the reports said a person drove, there were a person's commands in the log too
+    doubts: list[Doubt] = field(default_factory=list)  # neither a driver nor cleared; checks/heeded.py
+    moving: list[tuple[int, int]] = field(default_factory=list)  # when commands were moving the robot, where the log shows which topic is the motors'
     findings: list[Finding] = field(default_factory=list)
 
     def who_at(self, t: int) -> Segment | None:
@@ -67,7 +163,40 @@ class ControlResult:
         return None
 
 
-def check_control(log: LogFile, operator_patterns: list[str] | None = None, signed_time: dict[int, int] | None = None, chain=None, claims=None) -> ControlResult:
+def _touched(messages) -> set[int]:
+    """joystick messages in which somebody was at the stick: an axis away from where it rests, or another button than usual.
+    A stick that nobody holds drifts by a step now and then, and that is not a hand"""
+    by: dict[str, list] = {}
+    for m in messages:
+        b = m.body() if m.data is not None and (m.schema_name or "").rsplit("/", 1)[-1].lower() == "joy" else None
+        if isinstance(b, dict) and isinstance(b.get("axes"), (list, tuple)):
+            by.setdefault(m.topic, []).append((id(m), tuple(b["axes"]), tuple(b.get("buttons") or ())))
+    out = set()
+    for rows in by.values():
+        axes, buttons = Counter(a for _, a, _ in rows), Counter(k for _, _, k in rows)
+        rest, usual = axes.most_common(1)[0][0], buttons.most_common(1)[0][0]
+        out |= {i for i, a, k in rows if k != usual or len(a) != len(rest) or any(abs(x - y) > TOUCHED for x, y in zip(a, rest))}
+        out |= {-i for i, _, _ in rows}  # known to be a joystick's
+    return out
+
+
+def _is_word(m) -> bool:
+    """text and sensor readings don't drive anything, whatever their topic is called"""
+    kind = (m.schema_name or "").replace("/msg/", "/")
+    return kind == "std_msgs/String" or (kind.startswith("sensor_msgs/") and not kind.endswith("/Joy")) or kind.startswith("diagnostic_msgs/")
+
+
+def who_writes(tr, sticks: dict, operator: list[str], topics, motors: set[str] | None = None, person: set[str] | None = None, software: set[str] | None = None) -> tuple:
+    """The one place where it is decided which topic reaches the motors, and which topics are a person's or a program's.
+    None: as the log shows, by who repeats whom and by the topics' names. Otherwise somebody who knows the robot said it (setup.py),
+    and that goes before both. Gives back (commands with the motors' topic, joysticks to look at, the operator's topics)."""
+    person, software = person or set(), software or set()
+    return (with_motors(tr, motors) if motors else tr,
+            {t: s for t, s in sticks.items() if t not in software},
+            sorted((set(operator) | person & (set(tr.all) | set(sticks))) - software))  # a topic without commands, such as odometry, is nobody's driving, whatever the file says
+
+
+def check_control(log: LogFile, operator_patterns: list[str] | None = None, signed_time: dict[int, int] | None = None, chain=None, claims=None, motors: set[str] | None = None, person: set[str] | None = None, software: set[str] | None = None) -> ControlResult:
     """signed_time: id(message) -> the time the chain's signed recv_time gives it (chain.py). A message in it is
     placed by that time, not by the bag's log_time, so moving messages in bag time changes nothing here.
     chain: the ChainResult, when there is one. A message on a topic the chain node was subscribed to that has no
@@ -86,6 +215,9 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
         return has_chain and id(m) not in chain.matched_ids
     pats = [p.lower() for p in (operator_patterns or DEFAULT_OPERATOR_PATTERNS)]
     r.operator_topics = sorted(t for t in log.topic_counts if t not in QUAILL_TOPICS and any(fnmatch.fnmatch(t.lower(), p) for p in pats))
+    tr = trace_commands(log.messages, T, unseen)
+    tr, sticks, r.operator_topics = who_writes(tr, stick_topics(log.messages, T, unseen), r.operator_topics, log.topic_counts, motors, person, software)
+    person, software = person or set(), software or set()
     if has_chain:
         never = [t for t in r.operator_topics if t not in chain.chained_topics]
         if never:
@@ -102,9 +234,54 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
     def name_sources(tr) -> None:
         """Nobody said when a human drove, so there is nothing to learn the human's topic from. Say what steered the robot."""
         n = len(tr.moving)
-        parts = [f"{s} for {len(h) / n:.0%} (first at {fmt_rel(h[0][0], start)}, last at {fmt_rel(h[-1][0], start)})" for s, h in sorted(tr.hits.items(), key=lambda x: -len(x[1])) if len(h) >= max(MIN_DISTINCT_OPERATOR_MSGS, 0.02 * n)] if tr.sink else []
+        parts = []
+        for src, h in sorted(tr.hits.items(), key=lambda x: -len(x[1])) if tr.sink else ():
+            if len(h) < max(MIN_DISTINCT_OPERATOR_MSGS, 0.005 * n):
+                continue
+            runs: list[list[int]] = []
+            for t, _ in h:
+                if runs and t - runs[-1][1] <= 2 * NS:
+                    runs[-1][1] = t
+                else:
+                    runs.append([t, t])
+            text = f"{src} for {len(h) / n:.1%} (first at {fmt_rel(h[0][0], start)}, last at {fmt_rel(h[-1][0], start)}"
+            if len(h) < 0.5 * n:  # somebody who takes over now and then: say when
+                longest = sorted(sorted(runs, key=lambda x: x[0] - x[1])[:5])
+                text += f"; {len(runs)} stretch(es), " + ("the longest " if len(runs) > 5 else "") + ", ".join(f"{fmt_rel(a, start)}-{fmt_rel(b, start)}" for a, b in longest)
+            parts.append(text + ")")
         if parts:
             F.append(Finding("COMMAND_SOURCES", "L2", "info", f"{tr.sink} repeated the commands of {', '.join(parts)} of its movement: whose topics these are is not something the log says. Ask, or give an account of who was driving when (--claims) to hold against it"))
+
+    wheels: dict[str, list] = {}  # measured speeds, in the order of a command's numbers
+    for m in log.messages:
+        if m.motion and not unseen(m):
+            wheels.setdefault(m.topic, []).append((T(m), (0.0, 0.0, m.motion[3], m.motion[1], m.motion[2], 0.0)))
+    wheels = {k: sorted(v) for k, v in wheels.items()}
+
+    def doubt(kind: str, topic: str, stick: str, cuts, other: str = "") -> None:
+        why = f"{tr.sink} has numbers of its own kind, so it can't be compared with the stick's commands" if tr.told and tr.sink in log.own_commands else f"{tr.sink}, which repeats the others, repeated that one" if tr.sink and known(tr) else "the log doesn't show which of the two the motors followed"
+        words = DOUBT[kind].format(topic=topic, stick=stick, other=other, why=why)
+        r.doubts += [Doubt(a, b, kind, topic, stick, words) for a, b, *_ in cuts if not any(d.topic == topic and d.t_start <= b and a <= d.t_end for d in r.doubts)]
+
+    def sure(topic: str, stick: str, cuts) -> list:
+        """the cuts in which this stick really was driving, as far as the log shows; the others become doubts"""
+        if not cuts:
+            return []
+        if stick and only_speed(sticks[stick], tr.all.get(topic, [])):
+            doubt("speed", topic, stick, cuts)
+            return []
+        if stick and stick not in person and no_joystick(log.messages, stick):
+            doubt("program", topic, stick, cuts)
+            return []
+        kept, loose = heeded(tr, topic, cuts, wheels.values())
+        for a, b, other in loose if not tr.told or tr.sink in log.own_commands else ():  # known not to have reached the motors: no driving, and nothing to doubt
+            doubt("another" if stick else "unseen", topic, stick, [(a, b)], other)
+        return kept
+
+    def tell_doubts() -> None:
+        for words in dict.fromkeys(d.words for d in r.doubts):
+            cuts = merge([(d.t_start, d.t_end) for d in r.doubts if d.words == words])
+            F.append(Finding("DRIVER_UNCLEAR", "L2", "info", f"between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b in cuts[:8])}{f' and in {len(cuts) - 8} more stretches' if len(cuts) > 8 else ''}, {words}. So this says neither that a person drove nor that nobody did", cuts[0][0], cuts[-1][1]))
 
     reports = []
     malformed = 0
@@ -133,31 +310,106 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
         F.append(Finding("CONTROL_CLAIMED", "L2", "info", f"who was in control comes from {claims.path} ({claims.kind}), not from this log: it was held against the log's commands, which can contradict it but not prove it"))
     if not reports and not claimed:
         F.append(Finding("CONTROL_ABSENT", "L2", "info", f"no {CONTROL_TOPIC} channel: who was in control cannot be determined from this log"))
-        tr = trace_commands(log.messages, T, unseen)
+        r.moving = moving_runs(tr)
+        joints = arm_rows(log.messages, T, unseen)
+        r.arms = arm_commands(joints)
+        r.wheels = any(any(abs(x) > 1e-9 for x in c) for v in tr.all.values() for _, c in v)
+        r.planned = planned_arms(joints, r.arms)
+        for p in r.planned:
+            F.append(Finding("PLANNED_STEPS", "L2", "info", planned_words(p)))
+        for h in held_arms(joints, start, end):
+            cuts = arm_spans(h["seconds"], start, end)
+            if not cuts:
+                continue
+            r.driven += [(a, b, h["commands"] or h["robot"], "arm", h["arm"]) for a, b in cuts]
+            if not r.wheels:
+                r.moving = merge(r.moving + arm_spans(h["moving"], start, end))
+            F.append(Finding("ARM_FOLLOWED", "L2", "info", f"{held_words(h)}. That was so between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b in cuts[:12])}{f' and in {len(cuts) - 12} more stretches' if len(cuts) > 12 else ''}: whoever moved that arm was driving then"))
         name_sources(tr)
-        for topic, stick in stick_topics(log.messages, T, unseen).items():
+        for topic, stick in sticks.items():
             hit = follow_stick(stick, tr, [(start, end)])
+            taps = fed(stick, tr, [(start, end)])
+            if taps:
+                taps = (*taps[:3], sure(taps[0], topic, taps[3]))
+                r.driven += [(a, b, taps[0], "stick", topic) for a, b, _ in taps[3]]
+                if taps[3]:
+                    F.append(Finding("STICK_FEEDS", "L2", "info", f"{fed_words(topic, taps)}. Its commands moved the robot between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in taps[3][:12])}{f' and in {len(taps[3]) - 12} more stretches' if len(taps[3]) > 12 else ''}: whoever held that stick was driving then"))
+            else:
+                push = pushed(stick, tr, [(start, end)])
+                if push:
+                    push = (*push[:2], sure(push[0], topic, push[2]))
+                    r.driven += [(a, b, push[0], "stick", topic) for a, b, _ in push[2]]
+                    if push[2]:
+                        F.append(Finding("STICK_FEEDS", "L2", "info", f"{push_words(topic, push)}. Its commands moved the robot between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in push[2][:12])}{f' and in {len(push[2]) - 12} more stretches' if len(push[2]) > 12 else ''}: whoever held that stick was driving then"))
+                elif mix := blended(stick, tr, [(start, end)]):
+                    r.driven += [(a, b, mix[0], "shared", topic) for a, b, _ in mix[3]]
+                    F.append(Finding("STICK_BLENDED", "L2", "info", f"{blend_words(topic, mix)}. Shared control between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in mix[3][:12])}{f' and in {len(mix[3]) - 12} more stretches' if len(mix[3]) > 12 else ''}"))
+                elif not hit and (same := repeats(stick, tr)):
+                    F.append(Finding("STICK_REPEATS", "L2", "info", repeat_words(topic, same)))
             if not hit:
                 timed = stick_timed(stick, tr, [(start, end)])
+                if timed:
+                    timed = (*timed[:3], sure(timed[0], topic, timed[3]))
                 if timed and timed[3]:
+                    r.driven += [(a, b, timed[0], "stick", topic) for a, b, _ in timed[3]]
                     F.append(Finding("STICK_TIMED", "L2", "info", f"the commands on {timed[0]} were made by the joystick on {topic} between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in timed[3][:8])}: their changes came within 2 ms after a stick message ({timed[1]:.0%}, against {timed[2]:.0%} when moved by a few ms). Whoever held that stick was driving then"))
             if hit:
+                hit = (hit[0], sure(hit[0], topic, hit[1]))
+            if hit and hit[1]:
                 verdict, via, share, chance = stick_timing(stick, tr, hit[1])
                 how = {"caused": f": whoever held that stick was driving then (the commands on {via} came within 2 ms of its messages, {share:.0%} against {chance:.0%} when moved by a few ms)",
                        "not shown": ": probably whoever held that stick was driving then; the commands' timing does not confirm it (a teleop node on its own timer, or somebody copying the robot)"}.get(verdict, ": whoever held that stick was driving then")
+                r.driven += [(a, b, hit[0], "stick", topic) for a, b in hit[1]]
                 F.append(Finding("STICK_FOLLOWED", "L2", "info", f"{hit[0]} followed the joystick on {topic} between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b in hit[1][:8])}{how}"))
+        if not any(f.code in ("STICK_FEEDS", "STICK_BLENDED", "STICK_TIMED", "STICK_FOLLOWED") for f in F):
+            for topic, (steps, cuts) in grid_stretches(tr, [(start, end)]).items():
+                if topic in software:
+                    continue  # somebody who knows the robot says that no hand is behind them
+                if steps[3:] == ONE_GRID and topic not in person:
+                    doubt("steps", topic, "", cuts)
+                    continue
+                cuts = sure(topic, "", cuts)
+                if not cuts:
+                    continue
+                r.driven += [(a, b, topic, "steps", "") for a, b, _ in cuts]
+                F.append(Finding("STICK_STEPS", "L2", "info", f"{step_words(topic, steps)}. No recorded joystick was matched to them, so probably a person was driving with one that is not in this log. They moved the robot between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in cuts[:12])}{f' and in {len(cuts) - 12} more stretches' if len(cuts) > 12 else ''}"))
+        for topic in sorted(person & set(tr.all)):  # said to be a person's alone: its commands that moved the robot were a person's
+            times = [t for t, c in tr.all[topic] if any(abs(x) > 1e-3 for x in c)]
+            cuts = [(a, b) for a, b in merge([(t, t + NS) for t in times]) if len(times) >= MIN_DISTINCT_OPERATOR_MSGS]
+            cuts = [(a, max(a, b - NS)) for a, b in cuts]
+            cuts = [c for c in sure(topic, "", cuts) if not any(x <= c[1] and c[0] <= y for x, y, *_ in r.driven)]
+            if cuts:
+                r.driven += [(a, b, topic, "told", "") for a, b in cuts]
+                F.append(Finding("PERSON_TOPIC", "L2", "info", f"{topic} moved the robot between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b in cuts[:12])}{f' and in {len(cuts) - 12} more stretches' if len(cuts) > 12 else ''}, and the setup file says that only a person steers with it"))
+        moved = {t: cuts for t, s in sticks.items() if (cuts := stick_moved(s))}
+        if r.wheels and not r.driven and not r.doubts and not tr.told and not any(f.code == "STICK_REPEATS" for f in F):  # somebody held a stick while the robot drove, and nothing shows what it did
+            r.doubts += [Doubt(a, b, "unmatched", "", t, DOUBT["unmatched"].format(stick=t)) for t, cuts in moved.items() if sum(b - a for a, b in cuts) >= 2 * NS for a, b in cuts]
+        tell_doubts()
+        if moved and not r.wheels and not r.driven:  # no drive command anybody knows: do the robot's own messages carry the stick?
+            own = motor_topics(log.messages, T, unseen)
+            for topic in sorted(moved):
+                hits = follows_stick(sticks[topic], own)
+                real = [h for h in hits if not h["plain"]]
+                for h in real:
+                    r.wheels = True
+                    r.driven += [(a, b, h["topic"], "stick", topic) for a, b, _ in h["spans"]]
+                    F.append(Finding("STICK_MOTORS", "L2", "info", f"{h['topic']} is made by the joystick on {topic}: a number in it is {'a mix of two axes' if h['mixed'] else 'one axis'} of the stick in {h['share']:.0%} of comparisons ({h['moved']:.0%} with the stick moved in time). That was so between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in h['spans'][:12])}{f' and in {len(h["spans"]) - 12} more stretches' if len(h['spans']) > 12 else ''}. If those numbers go to the motors, whoever held that stick was driving then"))
+                if not real:
+                    r.stick_loose += [(a, b, topic) for a, b in moved[topic]]
+                    if hits:
+                        F.append(Finding("STICK_COPIED", "L2", "info", f"{', '.join(h['topic'] for h in hits)} repeats the joystick on {topic}. It may command the motors, or be a second copy of the joystick: ask"))
         return r
     def timeline() -> list[Segment]:
         reports.sort(key=lambda x: x[0])
 
-        # What counts as "the robot was still running"? Any non-Quaill message.
+        # What counts as "the robot was still running"? Any message that isn't the recorder's own.
         activity = sorted(T(m) for m in log.messages if m.topic not in QUAILL_TOPICS)
 
         # Heartbeat: how often does this recorder repeat the control state?
         if len(reports) >= 3:
             gaps = [b[0] - a[0] for a, b in zip(reports, reports[1:]) if b[0] > a[0]]
             r.heartbeat_ns = int(statistics.median(gaps)) if gaps else None
-        threshold = max(3 * r.heartbeat_ns, 5 * NS) if r.heartbeat_ns else None
+        threshold = max(3 * r.heartbeat_ns, 5 * NS) if r.heartbeat_ns else FEW_REPORTS_NS
 
         def active_between(a: int, b: int) -> tuple[int, int] | None:
             """First and last activity timestamps inside (a, b), or None."""
@@ -214,17 +466,39 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
     r.present = True
     segs = timeline() if reports else claimed
     r.segments = segs
-    tr = trace_commands(log.messages, T, unseen)
+    r.moving = moving_runs(tr)
     slack = CLAIM_SLACK_NS if r.from_claims else 0  # people round their times
 
     # The recorder can lie by omission: a human drives through a channel the mode flag does not watch.
     # Human command traffic during a stretch reported as not-human is the visible trace of that.
     if r.operator_topics:
-        op = sorted((T(m), content_key(m)) for m in log.messages if m.topic in r.operator_topics and not unseen(m))
+        theirs = [m for m in log.messages if m.topic in r.operator_topics and not unseen(m) and not _is_word(m)]
+        hands = _touched(theirs)
+        op = sorted((T(m), content_key(m)) for m in theirs if id(m) in hands or -id(m) not in hands)
         if r.from_claims:  # an account from outside is contradicted by commands the motors followed, not by a stick somebody touched
             op = sorted(h for t in r.operator_topics for h in tr.hits.get(t, []))
         unseen_ops = sum(1 for m in log.messages if m.topic in r.operator_topics and unseen(m))
         op_times = [t for t, _ in op]
+        drives = {t: v for t, v in tr.all.items() if any(abs(x) > 1e-3 for _, c in v for x in c)}
+        only_name = drives and not set(drives) & person and not set(drives) - set(r.operator_topics) and len(drives) == 1 and not any(s.who == "human" for s in segs)
+
+        def followed(cuts: list[list[int]]) -> list[list[int]]:
+            """without those in which only a name speaks for a person, or the motors followed something else"""
+            kept = []
+            for a, b in cuts:
+                mine = [t for t in drives if t in r.operator_topics and any(a <= x <= b and any(abs(y) > 1e-3 for y in c) for x, c in drives[t])]
+                if only_name and mine and not any(a <= T(m) <= b for m in theirs if id(m) in hands):
+                    doubt("name", mine[0], "", [(a, b)])
+                    continue
+                loose = [x for t in mine for x in heeded(tr, t, [(a, b)], wheels.values())[1]]
+                if mine and len(loose) == len(mine):
+                    if tr.told:
+                        continue
+                    doubt("another", mine[0], ", ".join(t for t in r.operator_topics if t not in drives) or mine[0], [(a, b)], loose[0][2])
+                    continue
+                kept.append([a, b])
+            return kept
+
         # Consecutive not-human segments count as one stretch: a mode source that flaps between AUTONOMOUS sub-modes
         # (or between operators of an empty seat) every half second would otherwise keep each segment under the bar.
         stretches: list[list] = []  # [t_start, t_end, mode names]
@@ -244,6 +518,17 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                 continue
             distinct = len({h for _, h in op[i:j]})
             if distinct >= MIN_DISTINCT_OPERATOR_MSGS:
+                cuts: list[list[int]] = []
+                for t in op_times[i:j]:
+                    if cuts and t - cuts[-1][1] <= 2 * NS:
+                        cuts[-1][1] = t
+                    else:
+                        cuts.append([t, t])
+                if not r.from_claims:
+                    cuts = followed(cuts)
+                    if not cuts:
+                        continue
+                r.operator_cuts += [(a, b) for a, b in cuts]
                 F.append(
                     Finding(
                         "CONTROL_INCONSISTENT",
@@ -271,12 +556,65 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
     other = [(a + slack, b - slack) for a, b in other if b - a > 2 * slack]
     if r.from_claims and not human:
         name_sources(tr)
-    for topic, stick in stick_topics(log.messages, T, unseen).items() if other else ():
+    for topic, stick in sticks.items() if other else ():
         if topic in r.operator_topics:
             continue  # looked at above
         hit = follow_stick(stick, tr, other)
+        timed = None if hit else stick_timed(stick, tr, other)
+        if hit:
+            hit = (hit[0], sure(hit[0], topic, hit[1]))
+        elif timed:
+            timed = (*timed[:3], sure(timed[0], topic, timed[3]))
+        seen = list(hit[1]) if hit else [(a, b) for a, b, _ in timed[3]] if timed else []
+        taps = fed(stick, tr, other)
+        if taps:
+            taps = (*taps[:3], sure(taps[0], topic, taps[3]))
+        for a, b, n in taps[3] if taps else ():
+            if any(x <= b and a <= y for x, y in seen):
+                continue  # already reported by a check below
+            F.append(
+                Finding(
+                    "CONTROL_SUSPECT",
+                    "L2",
+                    "warn",
+                    f"between {fmt_rel(a, start)} and {fmt_rel(b, start)}, while control was reported as not human, {n} moving commands came from {taps[0]}. {fed_words(topic, taps)}. Somebody holding that stick was driving, or software was publishing joystick messages. Look at this stretch",
+                    a,
+                    b,
+                )
+            )
+        push = None if taps else pushed(stick, tr, other)
+        if push:
+            push = (*push[:2], sure(push[0], topic, push[2]))
+        for a, b, n in push[2] if push else ():
+            if any(x <= b and a <= y for x, y in seen):
+                continue
+            F.append(
+                Finding(
+                    "CONTROL_SUSPECT",
+                    "L2",
+                    "warn",
+                    f"between {fmt_rel(a, start)} and {fmt_rel(b, start)}, while control was reported as not human, {n} moving commands came from {push[0]}. {push_words(topic, push)}. Somebody holding that stick was driving, or software was publishing joystick messages. Look at this stretch",
+                    a,
+                    b,
+                )
+            )
+        mix = None if taps or push else blended(stick, tr, other)
+        for a, b, n in mix[3] if mix else ():
+            if any(x <= b and a <= y for x, y in seen):
+                continue
+            F.append(
+                Finding(
+                    "CONTROL_SUSPECT",
+                    "L2",
+                    "warn",
+                    f"between {fmt_rel(a, start)} and {fmt_rel(b, start)}, while control was reported as not human, {blend_words(topic, mix)} ({n} commands). Somebody was steering together with the robot, or software was publishing joystick messages. Look at this stretch",
+                    a,
+                    b,
+                )
+            )
+        if not (hit or timed or taps or push or mix) and (same := repeats(stick, tr)):
+            F.append(Finding("STICK_REPEATS", "L2", "info", repeat_words(topic, same)))
         if not hit:
-            timed = stick_timed(stick, tr, other)
             for a, b, n in timed[3] if timed else ():
                 F.append(
                     Finding(
@@ -289,6 +627,8 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                     )
                 )
             continue
+        if not hit[1]:
+            continue
         verdict, via, share, chance = stick_timing(stick, tr, hit[1])
         why = {"caused": f"and the commands were timed by it: {share:.0%} of the changes on {via} came within 2 ms after a stick message, against {chance:.0%} when moved by a few ms, so the stick made them",
                "not shown": f"but the commands' timing does not show that the stick made them ({share:.0%} within 2 ms of a stick message, {chance:.0%} when moved by a few ms): a teleop node sending on its own timer looks like this, and so does somebody copying the robot on a stick that is not hooked up"}.get(verdict, "(the timing could not tell whether the stick made the commands)")
@@ -299,6 +639,34 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                     "L2",
                     "warn",
                     f"{hit[0]} followed the joystick on {topic} between {fmt_rel(a, start)} and {fmt_rel(b, start)} (one axis, one scale, one delay) while control was reported as not human, {why}. Somebody holding that stick was driving, or software was publishing joystick messages. Look at this stretch",
+                    a,
+                    b,
+                )
+            )
+    for h in held_arms(arm_rows(log.messages, T, unseen), start, end) if other else ():
+        for a, b in arm_spans(h["seconds"], start, end):
+            for x, y in other:
+                a1, b1 = max(a, x + EDGE_NS), min(b, y - EDGE_NS)
+                if b1 - a1 >= 2 * NS:
+                    F.append(Finding("CONTROL_SUSPECT", "L2", "warn", f"between {fmt_rel(a1, start)} and {fmt_rel(b1, start)}, while control was reported as not human, {held_words(h)}. Somebody was probably moving that arm", a1, b1))
+    told = [(f.t_start, f.t_end) for f in F if f.code in ("CONTROL_SUSPECT", "CONTROL_INCONSISTENT") and f.t_start is not None and f.t_end is not None]
+    for topic, (steps, cuts) in grid_stretches(tr, other).items() if other else ():
+        if topic in r.operator_topics:
+            continue
+        if topic in software:
+            continue
+        if steps[3:] == ONE_GRID:
+            doubt("steps", topic, "", cuts)
+            continue
+        for a, b, n in sure(topic, "", cuts):
+            if any(x <= b and a <= y for x, y in told):
+                continue
+            F.append(
+                Finding(
+                    "CONTROL_SUSPECT",
+                    "L2",
+                    "warn",
+                    f"between {fmt_rel(a, start)} and {fmt_rel(b, start)}, while control was reported as not human, {n} moving commands came from {topic}, and {step_words(topic, steps)}. No joystick message in this log explains them: either somebody drove with a joystick that was not recorded, or this robot's own software picks its speeds from such a list. Look at this stretch",
                     a,
                     b,
                 )
@@ -393,6 +761,9 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
             )
         )
 
+    by_hand = lambda t: any(a <= t <= b for a, b in human)  # noqa: E731
+    r.seconded = bool(r.traced_operator_topics) or any(len({a for t, a in s if by_hand(t)}) >= MIN_DISTINCT_OPERATOR_MSGS for s in sticks.values()) or any(len({c for t, c in tr.all.get(k, []) if by_hand(t)}) >= MIN_DISTINCT_OPERATOR_MSGS for k in r.operator_topics)
+    tell_doubts()
     # Handovers: every change of who (human / autonomous / nobody / unknown).
     for a, b in zip(segs, segs[1:]):
         if a.who != b.who or a.operator_ref != b.operator_ref:

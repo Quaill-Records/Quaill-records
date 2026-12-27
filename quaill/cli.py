@@ -1,16 +1,29 @@
-"""Command line. Exit codes: 0 meets checks, 1 does not, 2 unreadable or usage error."""
+"""Command line. Exit codes: 0 meets checks, 1 does not, 2 unreadable or usage error, 3 (who, --said) no answer in the log."""
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import shlex
+import subprocess
 import sys
+from datetime import datetime, timezone
+from glob import glob
 from pathlib import Path
 
 from . import __version__
 from .checks.profile import list_profiles
-from .engine import run
+from .engine import Report, run
+from .findings import clean, fmt_abs
 from .gen import CONTAINERS, SCENARIOS, generate
-from .report import render_json, render_text, render_who
+from .flight import check_flight, is_flight_log, render_flight
+from .hdf5 import _natural
+from .inputs import _sha_file
+from .limits import elsewhere
+from .lerobot import check_dataset, is_dataset, render_dataset
+from .mcapio import UnreadableLog, read_log
+from .report import parse_time, drove_json, drove_total, render_drove, render_drove_total, render_json, render_text, render_who
 
 
 def case(scenario, defect, note, exit_code, code=None, *, witness=True, pubkey=True, profile="quaill-control", encodings=("json", "cdr"), container="mcap", point_at=None):
@@ -61,12 +74,53 @@ DEMO_CASES = [
 ]
 
 
+def _named(*paths) -> None:
+    """a file the caller names has to be there: a typo is a usage error, not a fault of the log"""
+    for p in paths:
+        if p and not Path(p).exists() and not (len(p) in (64, 66, 130) and all(c in "0123456789abcdefABCDEF" for c in p)):  # a public key can be given as hex
+            raise FileNotFoundError(f"no such file: {p}")
+
+
+def _closing_of(rep: Report, command: list[str]) -> str:
+    return _closing(rep.path, rep.log.sha256 if rep.log else None, rep.log.start if rep.log else None, command)
+
+
+def _told(a):
+    """the setup file, read before any log is: a typo in it must stop the run"""
+    from .setup import load_setup
+
+    return load_setup(a.setup) if a.setup else None
+
+
+def cmd_setup(a) -> int:
+    """the questions about one robot, with the topics of one of its logs. Answered once, the file goes with every later log of that robot"""
+    from .setup import starter
+
+    _named(a.log)
+    if is_dataset(a.log) or is_flight_log(a.log):
+        print("error: a setup file is about the topics of a ROS log, and this is " + ("a dataset" if is_dataset(a.log) else "a flight log"), file=sys.stderr)
+        return 2
+    text = json.dumps(starter(read_log(a.log)), indent=2, ensure_ascii=False) + "\n"
+    if not a.out:
+        print(text, end="")
+        return 0
+    try:
+        with open(a.out, "x", encoding="utf-8", newline="\n") as f:  # x: answers that somebody filled in are never overwritten
+            f.write(text)
+    except FileExistsError:
+        print(f"error: {a.out} is already there, and it may hold answers. Give another name", file=sys.stderr)
+        return 2
+    print(clean(f"Wrote {a.out}. Fill in the lists, then: quaill drove {a.log} --setup {a.out}"))
+    return 0
+
+
 def cmd_verify(a) -> int:
-    rep = run(a.log, a.profile, a.witness, a.gap_seconds, a.pubkey, a.tsa_cert, a.map, a.claims)
+    _named(a.log, a.witness, a.pubkey, a.tsa_cert, a.map, a.claims, a.setup)
+    rep = run(a.log, a.profile, a.witness, a.gap_seconds, a.pubkey, a.tsa_cert, a.map, a.claims, setup=_told(a))
     if a.json:
         print(json.dumps(render_json(rep), indent=2))
     else:
-        print(render_text(rep))
+        print(render_text(rep) + "\n\n" + _closing_of(rep, a.argv))
     if a.out:
         try:
             Path(a.out).write_text(json.dumps(render_json(rep), indent=2), encoding="utf-8")
@@ -77,9 +131,178 @@ def cmd_verify(a) -> int:
 
 
 def cmd_who(a) -> int:
+    _named(a.log, a.witness)
     rep = run(a.log, "none", a.witness, a.gap_seconds)
-    print(render_who(rep, a.at))
-    return rep.exit_code
+    print(render_who(rep, a.at) + "\n\n" + _closing_of(rep, a.argv))
+    if rep.error:
+        return 2
+    t = parse_time(a.at, rep.log.start)
+    seen = rep.control.who_at(t) if rep.control and rep.control.present and rep.log.start <= t <= rep.log.end else None
+    return 3 if seen is None or seen.mode is None else rep.exit_code
+
+
+LOGS = (".mcap", ".db3", ".bag", ".ulg", ".bin", ".zst", ".zstd")
+BESIDE = ("-wal", "-shm", "-journal", ".witness.json", ".pubkey.pem")  # files that go with a log
+
+
+def _in_folder(folder: Path) -> tuple[list[str], list[str]]:
+    """(the logs, the other files) of a folder and the folders in it. A ROS 2 bag or a dataset is a folder of its own, and one log."""
+    found, other = [], []
+    for at, folders, files in os.walk(folder):
+        here = Path(at)
+        folders.sort(key=_natural)
+        if (here / "meta" / "info.json").is_file() or "metadata.yaml" in files and any(f.lower().endswith(LOGS) for f in files):
+            found.append(at)
+            folders.clear()
+            continue
+        for f in sorted(files, key=_natural):
+            if elsewhere(here / f):  # a link to another computer: even a look at it would send the user's login there
+                other.append(str(here / f))
+            elif not f.lower().endswith(BESIDE):
+                (found if f.lower().endswith(LOGS) or is_flight_log(here / f) else other).append(str(here / f))
+    return found, other
+
+
+def _logs(given: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """what the names on the command line stand for. Windows leaves *.ulg to the program; elsewhere the shell has filled it in"""
+    names, found, other, unread = [], [], [], []
+    for x in given:
+        if any(c in x for c in "*?[") and not Path(x).exists():
+            hits = sorted((h for h in glob(x, recursive=True) if not h.lower().endswith(BESIDE)), key=_natural)
+            if not hits:
+                raise FileNotFoundError(f"nothing goes by the name {x}")
+            names += hits
+        else:
+            _named(x)
+            names.append(x)
+    for x in names:
+        p = Path(x)
+        set_of_files = is_dataset(x) and not (p / "meta" / "info.json").is_file()  # HDF5, RLDS, Zarr: such a file anywhere below makes the folder a dataset
+        inside = _in_folder(p) if p.is_dir() and not (p / "metadata.yaml").is_file() and (set_of_files or not is_dataset(x)) else ([], [])
+        if set_of_files:
+            unread += [f for f in inside[0] if not f.lower().endswith(".bin") or is_flight_log(f)]
+            inside = ([], [])
+        found += inside[0] or [x]
+        other += inside[1] if inside[0] else []
+    return found, other, unread
+
+
+def _trouble(e: BaseException) -> str:
+    if isinstance(e, (OSError, ValueError, UnreadableLog)):
+        return str(e)
+    if isinstance(e, MemoryError):
+        return "it needs more memory than there is"
+    return f"it holds something that this checker doesn't expect ({type(e).__name__}). If it is a real log, that is the checker's fault: please report it"
+
+
+def _closing(path: str, sha: str | None, start: int | None, command: list[str]) -> str:
+    """The last line of a printed report, so that it can stand alone. The day of the check is only here: everything above it is the same whenever
+    the same file is checked."""
+    p = Path(path)
+    if not sha and p.is_file():
+        sha = _sha_file(p)[0]
+    when = "" if start is None else f", recorded {fmt_abs(start)[:16].replace('T', ' ')} UTC by its own clock" if start > 10**18 else ", it doesn't say when it was recorded"  # a clock that was never set begins in 1970
+    said = subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+    return clean(f"File {p.name or path}{f", SHA-256 {sha}{' over the files in it' if p.is_dir() else ''}" if sha else ''}{when}. Checked {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC with quaill-records {__version__}: quaill {said}")
+
+
+def _short(text: str) -> str:
+    """the headline of a report"""
+    lines = [x for x in text.split("\n")[1:] if x] or [text]
+    head = next((x for x in lines if re.match(r"[A-Z][A-Z' ]{3}", x)), lines[0])
+    head = re.split(r"\. |:$|: ", head)[0].rstrip(".")
+    return head if len(head) <= 150 else head[:150] + "..."
+
+
+def _doubtful(d) -> bool:
+    """what --strict objects to"""
+    return not isinstance(d, dict) and (d.exit_code or d.log and d.log.steps or any(f.code in ("DROVE_ON", "READINGS_COPIED", "PIECE_MAY_BE_GONE") for f in d.format_findings)) or isinstance(d, dict) and (d.get("damaged_files") or d.get("not_whole") or (d.get("missing_time") or {}).get("answer") == "missing" or d.get("contradictions", 0) > (d.get("autopilot") or "").startswith("PX4"))
+
+
+def _drove_one(path: str, a) -> dict:
+    """everything that is said about one log. It is let go again before the next one: a folder of them wouldn't fit into memory"""
+    from .said import EXIT, dataset_fits, flight_fits, log_fits, words
+
+    kind, sha, start, verdict = "log", None, 0, None
+    try:
+        kind = "dataset" if is_dataset(path) else "flight" if is_flight_log(path) else "log"
+        check, show, fits = {"dataset": (check_dataset, render_dataset, dataset_fits), "flight": (check_flight, render_flight, flight_fits), "log": (lambda x: run(x, "none", "", commands=a.commands, setup=a.told), render_drove, log_fits)}[kind]
+        d = check(path)
+        text, verdict = show(d), fits(d, a.said) if a.said else None
+        data = d if isinstance(d, dict) else drove_json(d)
+        doubtful = bool(a.strict and _doubtful(d))
+        sha, start = data.get("sha256"), (data.get("plain") or {}).get("start", 0) if kind == "flight" else data.get("start_ns", 0)
+        text = text.removesuffix(f"\n\nSHA-256 {sha}")  # it is in the closing line
+    except Exception as e:
+        if os.environ.get("QUAILL_TRACEBACK"):
+            raise
+        d, doubtful = Report(path, error=_trouble(e)), False
+        data, text = {"dataset" if kind == "dataset" else "log": path, "error": d.error}, clean(f"UNREADABLE: {d.error}")
+        verdict = log_fits(d, a.said) if a.said else None
+    wrong = bool(data.get("error"))
+    start = None if wrong else start
+    if verdict:
+        data = {**data, "said": {"claim": a.said, "answer": verdict[0].lower(), "why": verdict[1]}}
+    command = ["drove", path, *(x for c in a.commands for x in ("--commands", c)), *(["--setup", a.setup] if a.setup else []), *(["--said", a.said] if a.said else []), *(["--strict"] if a.strict else [])]
+    return {
+        "path": path, "kind": kind, "data": data, "wrong": wrong, "doubtful": doubtful, "code": EXIT[verdict[0]] if verdict else 0,
+        "short": clean(text) if wrong else _short(text), "text": (words(a.said, verdict) + "\n" if verdict else "") + text,
+        "closing": "" if a.json else _closing(path, sha, start, command), "light": None if isinstance(d, dict) else Report(path, error=d.error, control=d.control),
+    }
+
+
+def cmd_drove(a) -> int:
+    _named(a.setup)
+    a.told = _told(a)
+    paths, other, unread = _logs(a.log)
+    if (a.commands or a.setup) and all(is_dataset(x) or is_flight_log(x) for x in paths):
+        print(f"error: {'--commands names a topic' if a.commands else '--setup is about the topics'} of a ROS log, and this is " + ("a dataset" if is_dataset(paths[0]) else "a flight log"), file=sys.stderr)
+        return 2
+    found = []
+    for x in paths:
+        r = _drove_one(x, a)
+        found.append(r)
+        if not a.json:
+            print(("" if len(found) == 1 else "\n\n") + (clean(x) + "\n" if r["wrong"] and len(paths) > 1 else "") + r["text"] + "\n\n" + r["closing"], flush=True)
+            r["text"] = ""
+    logs = [r["light"] for r in found if r["kind"] == "log"]
+    left = f"Left out, because they aren't robot logs: {', '.join(clean(Path(x).name) for x in other[:12])}{f' and {len(other) - 12} more' if len(other) > 12 else ''}" if other else ""
+    if a.json:
+        out = [r["data"] for r in found]
+        print(json.dumps(out[0] if len(out) == 1 else {"logs": out, "total": drove_total(logs)} if len(logs) == len(out) else out, indent=2))
+        if left:
+            print(left, file=sys.stderr)
+    else:
+        if len(logs) > 1:
+            print("\n\n" + render_drove_total(logs))
+        if len(found) > 1:
+            same = len({Path(x).name for x in paths}) < len(paths)
+            names = [clean(x if same else Path(x).name) for x in paths]
+            wide = min(60, max(map(len, names)))
+            print(f"\n\nIN SHORT, {len(found)} logs:\n" + "\n".join(f"  {n:<{wide}}  {r['short']}" for n, r in zip(names, found)))
+        if left:
+            print("\n" + left)
+    if unread:
+        print(clean(f"NOT LOOKED AT: {len(unread)} other log(s) in the same folder, because it was read as one dataset: {', '.join(Path(x).name for x in unread[:12])}{' and others' if len(unread) > 12 else ''}. Give them by name, or as *.ulg"), file=sys.stderr if a.json else sys.stdout)
+    if unread or any(r["wrong"] for r in found):
+        return 2
+    if any(r["doubtful"] for r in found):
+        return 1
+    codes = {r["code"] for r in found}
+    return 1 if 1 in codes else max(codes, default=0)
+
+
+def cmd_phone(a) -> int:
+    from .phone import held_against, render_phone
+
+    _named(a.log, a.recording)
+    try:
+        d = held_against(a.log, a.recording)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(d, indent=2) if a.json else "\n".join([render_phone(d), "", *(_closing(x, None, None, a.argv) for x in (a.log, a.recording))]))
+    return {"they agree": 0, "they disagree": 1}.get(d["answer"], 3)
 
 
 def cmd_gen(a) -> int:
@@ -153,6 +376,7 @@ def cmd_demo(a) -> int:
             if c["point_at"] == "db3":
                 target = str(next(Path(out).glob("*.db3")))
             rep = run(target, c["profile"], witness, a.gap_seconds, pubkey)
+            print(f"\r{len(rows) + 1} logs checked", end="", file=sys.stderr, flush=True)
             found = rep.has(c["code"]) if c["code"] else True
             ok = found and rep.exit_code == c["exit"]
             all_ok &= ok
@@ -160,6 +384,7 @@ def cmd_demo(a) -> int:
             if a.verbose or (not ok and rep.error):
                 print(render_text(rep))
                 print("=" * 100)
+    print("\r" + " " * 30 + "\r", end="", file=sys.stderr, flush=True)
     w = max(len(r[0]) for r in rows)
     print(f"{'log':<{w}}  {'enc':<5} {'planted / format':<58} {'expected finding':<26} {'found':<6} {'exit':<5} check")
     for r in rows:
@@ -170,18 +395,19 @@ def cmd_demo(a) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="quaill", description="Checks a robot's log (MCAP, rosbag2 directory, .db3, ROS 1 .bag): who was in control, was anything changed, is anything missing.")
+    p = argparse.ArgumentParser(prog="quaill", description="Checks a robot's log (MCAP, rosbag2 directory, .db3, ROS 1 .bag): who was in control, was anything changed, is anything missing. 'quaill drove' also reads flight logs (PX4, ArduPilot, DJI) and robot-arm datasets, one or a folder of them.")
     p.add_argument("--version", action="version", version=f"quaill-records {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     v = sub.add_parser("verify", help="check one log and print a report")
     v.add_argument("log", help="robot.mcap | bag_dir/ | robot.db3 | robot.bag | *.zstd")
-    v.add_argument("--profile", default="quaill-control", help="profile name or path; 'none' for built-in checks only")
+    v.add_argument("--profile", default="auto", help="profile name or path; 'none' for built-in checks only (default: quaill-control for a log with Quaill Records channels, none for an ordinary log)")
     v.add_argument("--witness", default=None, help="witness file, or a directory of per-session witness files (default: <log>.witness.json, <bag_dir>/witness.json or <bag_dir>/witness/ if present; '' for none)")
     v.add_argument("--pubkey", default=None, help="the device's public key to check link signatures against: Ed25519 or ECDSA P-256, as PEM or hex (the type is read from the key) (default: <log>.pubkey.pem or <bag_dir>/device.pubkey.pem if present; '' for none)")
     v.add_argument("--tsa-cert", default=None, help="the timestamp authority's certificate (PEM or DER) to check RFC 3161 receipts against, instead of the one embedded in each receipt")
     v.add_argument("--map", default=None, help="a JSON file that points the profile's items and events at this fleet's own topics and field names (see quaill/profiles/MAPPING.md)")
     v.add_argument("--claims", default=None, help="who was driving according to somebody (JSON, CSV or a JSONL event log, see quaill/claims.py), held against the log's own commands")
+    v.add_argument("--setup", default=None, metavar="FILE", help="what you know about this robot's topics (see: quaill setup)")
     v.add_argument("--json", action="store_true", help="print JSON instead of text")
     v.add_argument("--out", default=None, help="also write the JSON report here")
     v.add_argument("--gap-seconds", type=float, default=2.0, help="silence longer than this is a gap (default 2.0)")
@@ -193,6 +419,26 @@ def main(argv: list[str] | None = None) -> int:
     wq.add_argument("--witness", default=None)
     wq.add_argument("--gap-seconds", type=float, default=2.0)
     wq.set_defaults(fn=cmd_who)
+
+    dr = sub.add_parser("drove", help="when was a person driving? For an ordinary log, worked out from the commands themselves")
+    dr.add_argument("log", nargs="+", help="one or more, a folder of them, or a name with * in it: a LeRobot dataset folder (arm recordings) | a PX4 (.ulg), ArduPilot (.bin) or DJI app (.txt) flight log | robot.mcap | bag_dir/ | robot.db3 | robot.bag | *.zstd")
+    dr.add_argument("--json", action="store_true", help="print JSON instead of text")
+    dr.add_argument("--commands", action="append", default=[], metavar="TOPIC", help="this topic steers the robot, in a message type of your own; may be given several times (ROS logs only)")
+    dr.add_argument("--setup", default=None, metavar="FILE", help="what you know about this robot's topics: which one reaches the motors, which ones a person or software writes (see: quaill setup; ROS logs only)")
+    dr.add_argument("--said", choices=["autonomous", "person"], help="somebody's word for the whole run: does the log fit it? Exit code 0 yes, 1 no, 3 nothing against it or can't tell")
+    dr.add_argument("--strict", action="store_true", help="exit code 1 when the log contradicts itself, is damaged or probably misses readings. Without it, 0 only means that the file was read")
+    dr.set_defaults(fn=cmd_drove)
+
+    su = sub.add_parser("setup", help="write the questions about one robot, to answer once and use with every later log of it")
+    su.add_argument("log", help="any ROS log of that robot")
+    su.add_argument("--out", default=None, help="write them here (default: print them)")
+    su.set_defaults(fn=cmd_setup)
+
+    ph = sub.add_parser("phone", help="hold a log against the gyroscope recording of a phone that rode along on the robot")
+    ph.add_argument("log")
+    ph.add_argument("recording", help="the table (.csv) or .zip that the phone app exported, with a time column and three gyroscope columns")
+    ph.add_argument("--json", action="store_true")
+    ph.set_defaults(fn=cmd_phone)
 
     g = sub.add_parser("gen", help="write a synthetic test log (reference/example recorder)")
     g.add_argument("out", help="file path for mcap/.bag, directory path for rosbag2 containers")
@@ -226,14 +472,20 @@ def main(argv: list[str] | None = None) -> int:
     dl = sub.add_parser("defects", help="list the defects and containers the generator can produce")
     dl.set_defaults(fn=lambda a: (print("\n".join(f"{s:<16} {k:<24} {v}" for s, ds in SCENARIOS.items() for k, v in ds.items())), print(), print("\n".join(f"{'container':<16} {k:<24} {v}" for k, v in CONTAINERS.items())), 0)[-1])
 
+    for s in (sys.stdout, sys.stderr):  # Windows writes files in an alphabet of 256 letters otherwise, and stops at the first name that has others
+        if hasattr(s, "reconfigure"):
+            s.reconfigure(errors="backslashreplace", **({} if s.isatty() or os.environ.get("PYTHONIOENCODING") else {"encoding": "utf-8"}))
     a = p.parse_args(argv)
+    a.argv = sys.argv[1:] if argv is None else argv
     try:
         return a.fn(a)  # --witness "" means: do not look for a default witness file
-    except FileNotFoundError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    except ValueError as e:
-        print(f"error: {e}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("stopped", file=sys.stderr)
+        return 130
+    except Exception as e:
+        if os.environ.get("QUAILL_TRACEBACK"):
+            raise
+        print(clean(f"error: {_trouble(e)}"), file=sys.stderr)
         return 2
 
 

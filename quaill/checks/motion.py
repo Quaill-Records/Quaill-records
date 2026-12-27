@@ -1,6 +1,6 @@
 """Did the robot move the way its recorded commands say it should?
 
-Wheel odometry is a second witness inside an ordinary log: no Quaill channel is needed. If the robot moves in a way
+Wheel odometry is a second witness inside an ordinary log: no Quaill Records channel is needed. If the robot moves in a way
 none of the recorded commands of the last second explains, then either commands are missing from the log, or
 something else moved the robot (a person, a slope, a second driver whose commands were not recorded). The check
 says "not explained" and stops there: movement alone never proves who drove.
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import struct
 from dataclasses import dataclass, field
 
@@ -23,9 +24,30 @@ WINDOW_NS = NS  # a movement may answer any command of the last second (motors r
 SLACK_NS = NS // 20
 SPEED_TOL, TURN_TOL = 0.05, 0.15  # m/s, rad/s
 MIN_RUN_NS = NS // 2
+OVERSHOOT = 0.15  # of the top commanded speed: motors overshoot, tracks slip
+OFTEN, OFTEN_EVERY_NS = 3, 180 * NS  # this many stretches, and one per 3 minutes or more: the robot is like that, no single stretch stands out
+LEADS = tuple(NS * ms // 1000 for ms in (0, 50, 100, 200, 400))  # how far ahead of the movement a command may be
 JOIN_NS = NS // 2
 MIN_MOVING = 60  # measurements with movement needed before anything is said
+STOPPED = 0.25  # of the movement, while every command of the last second said stop
 MIN_EXPLAINED = 0.7  # below this the two topics simply do not describe the same thing (units, frames, another robot)
+
+
+def measured_imu(encoding: str, schema_name: str | None, data: bytes) -> tuple[float, ...] | None:
+    """turning x, y, z (rad/s) and acceleration x, y, z from a sensor_msgs/Imu message. Its 37 numbers stand at the end, whatever the header is"""
+    if not schema_name or schema_name.rsplit("/", 1)[-1] != "Imu" or not schema_name.startswith("sensor_msgs") or encoding not in ("cdr", "ros1") or not 296 <= len(data) <= 4096:
+        return None
+    v = struct.unpack((">" if encoding == "cdr" and not data[1] & 1 else "<") + "37d", data[-296:])
+    return (*v[13:16], *v[25:28])
+
+
+def measured_place(encoding: str, schema_name: str | None, data: bytes) -> tuple[float, float, float] | None:
+    """x, y (m) and heading (rad) from a nav_msgs/Odometry message: 85 numbers at its end, the position first"""
+    if not schema_name or schema_name.rsplit("/", 1)[-1] != "Odometry" or not schema_name.startswith("nav_msgs") or encoding not in ("cdr", "ros1") or not 680 <= len(data) <= 4096:
+        return None
+    x, y, _, a, b, c, w = struct.unpack_from((">" if encoding == "cdr" and not data[1] & 1 else "<") + "7d", data, len(data) - 680)
+    out = (x, y, math.atan2(2 * (w * c + a * b), 1 - 2 * (b * b + c * c)))
+    return out if all(map(math.isfinite, out)) else None
 
 
 def measured_motion(encoding: str, schema_name: str | None, data: bytes) -> tuple[int, float, float, float] | None:
@@ -74,10 +96,28 @@ def _moving(m) -> bool:
     return abs(m[1]) > SPEED_TOL or abs(m[2]) > SPEED_TOL or abs(m[3]) > TURN_TOL
 
 
+def _is_measurement(cmds, times, meas) -> bool:
+    """A command comes before the movement. A speed that fits the movement best at the same moment or later was measured,
+    not commanded: many robots publish their own speed as the same message type as a command."""
+    use = meas[:: len(meas) // 2000 + 1]
+
+    def off(d: int) -> float:
+        n = total = 0
+        for m in use:
+            i = bisect.bisect_right(times, m[0] - d) - 1
+            if i >= 0 and m[0] - d - times[i] <= WINDOW_NS:
+                n += 1
+                total += sum(abs(cmds[i][k] - m[k]) for k in (1, 2, 3))
+        return total / n if n >= MIN_MOVING // 2 else float("inf")
+
+    return min(off(-d) for d in LEADS) < 0.8 * min(off(d) for d in LEADS if d)
+
+
 def _unexplained(cmds, times, meas):
     """measurements that no command of the last second accounts for; ramps between two commands count as explained"""
     out = []
-    tol = (SPEED_TOL, SPEED_TOL, TURN_TOL)
+    top = [max(abs(c[k]) for c in cmds) for k in (1, 2, 3)]
+    tol = (max(SPEED_TOL, OVERSHOOT * top[0]), max(SPEED_TOL, OVERSHOOT * top[1]), max(TURN_TOL, OVERSHOOT * top[2]))
     for m in meas:
         if m[0] < times[0] + SLACK_NS or m[0] > times[-1] + WINDOW_NS:
             continue  # the log holds no commands yet, or none any more
@@ -103,10 +143,11 @@ def check_motion(log: LogFile, chain=None) -> MotionResult:
             continue
         if m.motion is not None:
             meas.setdefault(m.topic, []).append((m.log_time, m.motion))
-        elif not m.topic.startswith("/quaill/") and may_be_command(m.encoding, m.schema_name, m.data):
+        elif not m.topic.startswith("/quaill/") and m.topic not in log.own_commands and may_be_command(m.encoding, m.schema_name, m.data):
             v = command_vector(m.body())
             if v is not None and len(v) == 6:  # angular x y z, linear x y z
                 cmds.setdefault(m.topic, []).append((m.log_time, v[3], v[4], v[2]))
+    own = [(m.log_time, 0.0, *v) for m in log.messages if m.topic in log.own_commands and (v := command_vector(m.body()))]  # in units of their own, but they do move it
     best = None
     placed = {}
     for mt, ms in meas.items():
@@ -120,6 +161,8 @@ def check_motion(log: LogFile, chain=None) -> MotionResult:
             if len(seen) < MIN_MOVING:
                 continue
             share = 1 - len(_unexplained(cs, [c[0] for c in cs], seen)) / len(seen)
+            if share >= MIN_EXPLAINED and _is_measurement(cs, [c[0] for c in cs], seen):
+                continue
             count = round(share * len(seen))  # the topic that explains most of the drive, not the one that explains a corner of it perfectly
             if best is None or (count, share) > best[0]:
                 best = ((count, share), ct, mt)
@@ -128,6 +171,13 @@ def check_motion(log: LogFile, chain=None) -> MotionResult:
     (_, r.explained), r.command_topic, r.motion_topic = best
     start = log.start or 0
     if r.explained < MIN_EXPLAINED:
+        cs, times = cmds[r.command_topic], [c[0] for c in cmds[r.command_topic]]
+        ms = [x for x in placed[r.motion_topic] if _moving(x) and times[0] + SLACK_NS <= x[0] <= times[-1] + SLACK_NS]
+        part = [(x, cs[bisect.bisect_left(times, x[0] - WINDOW_NS) : bisect.bisect_right(times, x[0] + SLACK_NS)]) for x in ms]
+        busy = sorted(c[0] for v in (*cmds.values(), own) for c in v if any(abs(x) > 1e-3 for x in c[1:]))  # on any topic
+        still = [x for x, near in part if near and bisect.bisect_left(busy, x[0] - WINDOW_NS) == bisect.bisect_right(busy, x[0] + SLACK_NS)]
+        if len(still) >= max(MIN_MOVING, STOPPED * len(ms)):
+            r.findings.append(Finding("MOTION_WHILE_STOPPED", "L2", "warn", f"the robot moved on {r.motion_topic} between {fmt_rel(still[0][0], start)} and {fmt_rel(still[-1][0], start)} while every command that could be read, on {r.command_topic} and elsewhere, said stop ({len(still) / len(ms):.0%} of its movement): other commands moved it that aren't in this log, or something pushed it, or these commands were changed", still[0][0], still[-1][0]))
         r.findings.append(Finding("MOTION_NOT_COMPARABLE", "L2", "info", f"only {r.explained:.0%} of the movement on {r.motion_topic} fits the commands on {r.command_topic}, the best match in this log: too little to tell a missing command from a robot that is described differently"))
         return r
     cs, ms = cmds[r.command_topic], placed[r.motion_topic]
@@ -138,10 +188,13 @@ def check_motion(log: LogFile, chain=None) -> MotionResult:
             runs[-1].append(m)
         else:
             runs.append([m])
+    runs = [x for x in runs if x[-1][0] - x[0][0] >= MIN_RUN_NS and len(x) >= 5]
+    if len(runs) >= OFTEN and (times[-1] - times[0]) / len(runs) <= OFTEN_EVERY_NS:
+        long_ = sorted(sorted(runs, key=lambda x: x[0][0] - x[-1][0])[:3])
+        r.findings.append(Finding("MOTION_LOOSE", "L2", "info", f"{r.motion_topic} moved in a way {r.command_topic} does not explain {len(runs)} times, all through the log ({r.explained:.0%} of the movement is explained): this robot follows those commands loosely (slip, overshoot, commands changed on the way), so a missing command would not stand out. The longest: " + ", ".join(f"{fmt_rel(x[0][0], start)} to {fmt_rel(x[-1][0], start)}" for x in long_), runs[0][0][0], runs[-1][-1][0]))
+        return r
     for run in runs:
         a, b = run[0][0], run[-1][0]
-        if b - a < MIN_RUN_NS or len(run) < 5:
-            continue
         i, j = bisect.bisect_left(times, a - WINDOW_NS), bisect.bisect_right(times, b)
         fast, turn = max((abs(x[1]) for x in run)), max((abs(x[3]) for x in run))
         last = cs[bisect.bisect_right(times, a) - 1]

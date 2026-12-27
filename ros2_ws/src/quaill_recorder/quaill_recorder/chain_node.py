@@ -42,6 +42,7 @@ from .hashing import GENESIS, as_stored, link_hash, message_hash
 CHAIN_TOPIC = "/quaill/chain"
 SESSION_TOPIC = "/quaill/session"
 CONTROL_TOPIC = "/quaill/control_mode"
+SOURCES_TOPIC = "/quaill/sources"  # which programs are connected to the command topics (sources_node.py)
 NEVER_CHAIN = {CHAIN_TOPIC, "/rosout", "/parameter_events"}
 MARKER_WAIT_S = 2.0  # how long shutdown waits for its own CLEAN_SHUTDOWN to come back; launch sends SIGTERM after 5 s
 
@@ -67,7 +68,7 @@ class ChainNode(Node):
 
         self.topics = list(self.get_parameter("topics").value)
         if self.get_parameter("chain_quaill_topics").value:
-            for t in (CONTROL_TOPIC, SESSION_TOPIC):
+            for t in (CONTROL_TOPIC, SESSION_TOPIC, SOURCES_TOPIC):
                 if t not in self.topics:
                     self.topics.append(t)
         self.discover = bool(self.get_parameter("discover").value)

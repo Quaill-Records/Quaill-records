@@ -4,7 +4,7 @@
   <name>quaill_msgs</name>
   <version>0.0.2</version>
   <description>Message definitions for Quaill Records: who is in control, session markers, hash-chain links.</description>
-  <maintainer email="254507736+Deseace@users.noreply.github.com">Quaill</maintainer>
+  <maintainer email="254507736+Deseace@users.noreply.github.com">Quaill LLC</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

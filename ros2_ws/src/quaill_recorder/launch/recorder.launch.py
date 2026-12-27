@@ -1,4 +1,4 @@
-"""Launch the two Quaill sidecar nodes with config/default.yaml (override with config:=/path/to.yaml)."""
+"""Launch the three Quaill Records sidecar nodes with config/default.yaml (override with config:=/path/to.yaml)."""
 import os
 
 from ament_index_python.packages import get_package_share_directory
@@ -15,6 +15,7 @@ def generate_launch_description():
         [
             DeclareLaunchArgument("config", default_value=default),
             Node(package="quaill_recorder", executable="control_mode", name="quaill_control_mode", parameters=[config], output="screen"),
+            Node(package="quaill_recorder", executable="sources", name="quaill_sources", output="screen"),
             Node(package="quaill_recorder", executable="chain", name="quaill_chain", parameters=[config], output="screen"),
         ]
     )

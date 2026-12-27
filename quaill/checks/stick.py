@@ -162,7 +162,7 @@ def follow_stick(stick, tr: Trace, spans) -> tuple[str, list[tuple[int, int]]] |
 # driver sends a message every few milliseconds, so "soon after a stick message" alone proves nothing: somebody
 # copying the robot moves the stick exactly when the commands change. The test is finer: moved by 3-12 ms (still
 # inside the same burst), do the changes still sit within 2 ms of a stick message sent off the driver's steady beat?
-# On two real runs: 76-95% as recorded, 27-32% when moved. A copier's commands come from the robot's own clock and sit at the moved level.
+# On two real runs: 55-94% as recorded, 23-29% when moved. A copier's commands come from the robot's own clock and sit at the moved level.
 # Used only to word the finding: a teleop node that sends on its own timer shows no timing either, and still drove.
 CAUSE_NS = 2_000_000
 MIN_CHANGES = 20

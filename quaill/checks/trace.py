@@ -39,7 +39,7 @@ def content_key(m) -> str:
     """What a message says, without when it was said. An untouched joystick sends the same state with a new header stamp
     many times a second; that is one state, not many commands. Falls back to the byte hash when the content was not kept."""
     body = m.body() if m.data is not None else None
-    if not isinstance(body, dict):
+    if not isinstance(body, dict) or not body:  # {}: the file gives no fields for it, and then every command would look the same
         return m.hash
     return json.dumps({k: v for k, v in body.items() if k not in ("header", "stamp")}, sort_keys=True, default=str)
 
@@ -52,6 +52,9 @@ def _numbers(o) -> tuple[float, ...]:
     return ()
 
 
+MOST = 1e12  # no robot is that fast. A log may hold any number, and the square of a larger one stops the arithmetic
+
+
 def command_vector(body) -> tuple[float, ...] | None:
     """The numbers of a motion command without its timestamp, or None if the message is something else (odometry, for one)."""
     if not isinstance(body, dict):
@@ -62,7 +65,9 @@ def command_vector(body) -> tuple[float, ...] | None:
             b = b[wrapper]
     if set(b) == {"linear", "angular"} or "steering_angle" in b:
         v = _numbers(b)
-        return v if v and all(x == x and abs(x) != float("inf") for x in v) else None
+        if not v or not all(x == x and abs(x) != float("inf") for x in v):
+            return None
+        return v if max(map(abs, v)) < MOST else tuple(max(-MOST, min(MOST, x)) for x in v)
     return None
 
 
@@ -73,36 +78,55 @@ class Trace:
     hits: dict[str, list[tuple[int, tuple[float, ...]]]] = field(default_factory=dict)
     moving: list[int] = field(default_factory=list)  # times of the output's commands that move the robot
     all: dict[str, list[tuple[int, tuple[float, ...]]]] = field(default_factory=dict)  # every six-number command per topic, standing still included
+    told: frozenset = frozenset()  # the motors' topics, when somebody who knows the robot named them
 
 
 def _close(a, b) -> bool:
-    return all(abs(x - y) <= ABS_TOL + REL_TOL * max(abs(x), abs(y)) for x, y in zip(a, b))
+    for x, y in zip(a, b):
+        d = abs(x - y)
+        if d > ABS_TOL and d > ABS_TOL + REL_TOL * max(abs(x), abs(y)):  # the first test is only quicker
+            return False
+    return True
 
 
 def _matches(src, dst):
     """dst commands that repeat a src command sent just before."""
     times = [t for t, _ in src]
+    sums = [sum(v) for _, v in src]
+    most = REL_TOL * max((sum(map(abs, v)) for _, v in src), default=0.0) + 1e-9
+    window: list[tuple[float, int]] = []  # (sum, index) of the src commands sent just before, by sum: only those with nearly the same sum can be close
+    lo = hi = 0
     out = []
     for t, v in dst:
         i, j = bisect.bisect_left(times, t - LAG_NS), bisect.bisect_right(times, t + JITTER_NS)
-        if any(_close(v, src[k][1]) for k in range(j - 1, i - 1, -1)):
+        for k in range(max(hi, i), j):
+            bisect.insort(window, (sums[k], k))
+        for k in range(lo, min(i, hi)):
+            del window[bisect.bisect_left(window, (sums[k], k))]
+        lo, hi = i, max(hi, j)
+        s = sum(v)
+        room = len(v) * ABS_TOL + REL_TOL * sum(map(abs, v)) + most
+        a, b = bisect.bisect_left(window, (s - room, -1)), bisect.bisect_right(window, (s + room, len(src)))
+        if any(_close(v, src[k][1]) for _, k in window[a:b]):
             out.append((t, v))
     return out
 
 
 def trace_commands(messages, time_of, skip) -> Trace:
-    topics: dict[str, list] = {}
-    every: dict[str, list] = {}
+    vectors: dict[str, list] = {}
     for m in messages:
         if m.data is None or m.topic.startswith("/quaill/") or not may_be_command(m.encoding, m.schema_name, m.data) or skip(m):
             continue
         v = command_vector(m.body())
-        if v is not None and len(v) == 6:
-            every.setdefault(m.topic, []).append((time_of(m), v))
-        if v is not None and any(abs(x) > ABS_TOL for x in v):
-            topics.setdefault(m.topic, []).append((time_of(m), v))
-    for ms in (*topics.values(), *every.values()):
-        ms.sort()
+        if v is not None:
+            vectors.setdefault(m.topic, []).append((time_of(m), v))
+    return trace_vectors(vectors)
+
+
+def trace_vectors(vectors: dict[str, list]) -> Trace:
+    """the same for commands already read: topic -> [(time, numbers)]"""
+    every = {k: x for k, v in vectors.items() if (x := sorted(c for c in v if len(c[1]) == 6))}
+    topics = {k: x for k, v in vectors.items() if (x := sorted(c for c in v if any(abs(n) > ABS_TOL for n in c[1])))}
     if len(topics) < 2:
         return Trace(all=every)
     pair = {}
@@ -116,6 +140,17 @@ def trace_commands(messages, time_of, skip) -> Trace:
     if not explained[sink]:
         return Trace(all=every)
     return Trace(sink, {s: h for (s, d), h in pair.items() if d == sink and h}, [t for t, _ in topics[sink]], every)
+
+
+def with_motors(tr: Trace, motors) -> Trace:
+    """the same commands, with the motors' topic named by somebody instead of guessed. Of several named, the busiest is the one followed"""
+    moves = {t: x for t, v in tr.all.items() if (x := [c for c in v if any(abs(n) > ABS_TOL for n in c[1])])}
+    here = sorted(set(motors) & set(moves))
+    if not here:
+        return tr
+    sink = max(here, key=lambda t: len(moves[t]))
+    hits = {s: h for s, src in moves.items() if s != sink and (h := _matches(src, moves[sink]))}
+    return Trace(sink, hits, [t for t, _ in moves[sink]], tr.all, frozenset(here))
 
 
 def _inside(items, spans, key=lambda x: x):
@@ -138,6 +173,16 @@ def learn_sources(tr: Trace, human: list[tuple[int, int]], other: list[tuple[int
             continue
         (shared if o_all and len(o) >= 0.5 * len(o_all) else mine).append(s)
     return mine, shared, bool(mine or shared)
+
+
+def moving_runs(tr: Trace) -> list[tuple[int, int]]:
+    """When commands were moving the robot, pauses under a second included. Empty when the log doesn't say which topic
+    is the motors': several command topics and none of them repeats another."""
+    live = {k: [t for t, c in v if any(abs(x) > ABS_TOL for x in c)] for k, v in tr.all.items()}
+    live = {k: v for k, v in live.items() if v}
+    if tr.sink:
+        return _runs(tr.moving, NS)
+    return _runs(next(iter(live.values())), NS) if len(live) == 1 else []
 
 
 SWITCH_NS = 5 * NS  # the motors must run this long on something else before a topic counts as one source among several

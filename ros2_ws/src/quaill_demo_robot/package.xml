@@ -4,7 +4,7 @@
   <name>quaill_demo_robot</name>
   <version>0.0.2</version>
   <description>A fake robot with real handovers: an autonomous driver, keyboard teleop, and a mode manager that decides whose commands reach /cmd_vel. No simulator needed.</description>
-  <maintainer email="254507736+Deseace@users.noreply.github.com">Quaill</maintainer>
+  <maintainer email="254507736+Deseace@users.noreply.github.com">Quaill LLC</maintainer>
   <license>Apache-2.0</license>
 
   <depend>rclpy</depend>

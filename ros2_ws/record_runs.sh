@@ -32,7 +32,7 @@ OUT="$(realpath -m "${1:-$PWD/ros2-runs}")"
 STATE="${QUAILL_STATE_DIR:-$HOME/.quaill}"
 QUAILL="${QUAILL_BIN:-quaill}"
 ROBOT_TOPICS="/cmd_vel /odom /auto/cmd_vel /teleop/cmd_vel"
-QUAILL_TOPICS="/quaill/control_mode /quaill/session /quaill/chain"
+QUAILL_TOPICS="/quaill/control_mode /quaill/session /quaill/sources /quaill/chain"
 CONFIG="$(ros2 pkg prefix quaill_recorder)/share/quaill_recorder/config/default.yaml"
 export PYTHONUNBUFFERED=1 RCUTILS_LOGGING_BUFFERED_STREAM=0 RCUTILS_COLORIZED_OUTPUT=0
 mkdir -p "$OUT/logs" "$OUT/reports"

@@ -12,7 +12,7 @@ Sources (parameter `source`):
             with operator_ref from `operator_ref` (the person at the vehicle); REMOTE (4) -> MANUAL with
             operator_ref from `remote_operator_ref` (the remote station); STOP (1) -> NOT_READY; UNKNOWN (0) ->
             NO_COMMAND. The reason records which of LOCAL / REMOTE it was, so the log keeps the distinction
-            Autoware draws and the Quaill mode numbering does not.
+            Autoware draws and the Quaill Records mode numbering does not.
 
 Publishes /quaill/control_mode immediately on every change and as a heartbeat at `heartbeat_hz`.
 The profile rule: whatever publishes the source should be the arbiter that decides whose commands

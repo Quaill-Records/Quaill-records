@@ -1,4 +1,4 @@
-# Privacy note for the Quaill layout (not legal advice)
+# Privacy note for the Quaill Records layout (not legal advice)
 
 The layout exists to answer "who was in control, when". That is personal data the moment "who" can be traced to a person. This page says what the layout stores, what it does not, and what a maker or operator should think about before turning it on. It is general information, not legal advice; check your own situation with a lawyer.
 

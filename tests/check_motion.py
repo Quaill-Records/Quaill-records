@@ -94,6 +94,14 @@ bad += not ok
 print("ok:" if ok else "FAIL:", "an input that covers part of the drive is not taken for the motors' topic ->", r.command_topic)
 expect("steady drive, commands silent for 6 s", ["MOTION_WITHOUT_COMMANDS"], stop_at=(20, 26))
 expect("speeds in other units: nothing is claimed", ["MOTION_NOT_COMPARABLE"], scale=3.0)
+m = drive()
+for x in m.messages:  # most of the commands are set to zero afterwards
+    if x.topic == "/cmd_vel" and x.log_time > T0 + 15 * NS:
+        x.data = twist(0.0, 0.0)
+r = check_motion(m)
+ok = "MOTION_WHILE_STOPPED" in [f.code for f in r.findings]
+bad += not ok
+print("ok:" if ok else "FAIL:", "commands blanked for most of the drive: said that it moved while told to stop ->", [f.code for f in r.findings])
 hit = sum(any(f.code.startswith("MOTION_") for f in check_motion(drive(hide=(16, 24), seed=s)).findings) for s in range(1, 21))
 print(f"{'ok' if hit >= 17 else 'FAIL'}: 8 s of commands missing, noticed in {hit}/20 drives (a robot standing still leaves nothing to notice)")
 bad += hit < 17

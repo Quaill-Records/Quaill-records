@@ -13,6 +13,7 @@ from ..chain import ChainResult
 from ..findings import NS, Finding, fmt_dur, fmt_rel
 from ..mcapio import CHAIN_TOPIC, END_MARKERS, SESSION_TOPIC, LogFile
 
+CLOCK_SET = 946_684_800 * NS  # the year 2000: a robot that starts without a clock logs from 1970 until it gets one
 MARKER_TOLERANCE = 1 * NS
 STARTUP_TOLERANCE = 5 * NS  # rosbag2 subscribes topic by topic; a latched marker can arrive this long before the rest
 
@@ -22,6 +23,7 @@ class Gap:
     t_start: int
     t_end: int
     explanation: str | None
+    clock: bool = False  # not a silence: the clock was set forward, and the senders' numbers run on
 
     @property
     def explained(self) -> bool:
@@ -80,6 +82,13 @@ def check_completeness(log: LogFile, chain: ChainResult, gap_threshold_ns: int =
                 return e
         return None
 
+    def unbroken(a: int, b: int) -> str:
+        """a clock that is set forward leaves a hole in the times, but none in the numbers"""
+        at = {t: (sid, seq) for (sid, seq), t in chain.matched_time.items() if t in (a, b)}
+        if a in at and b in at and at[a][0] == at[b][0] and at[b][1] - at[a][1] in range(1, 4):
+            return ". The chain runs on without a missing link, so no sealed message was taken out here: the robot's clock was set forward, everything was paused, or the recorder was stopped and carried on"
+        return ""
+
     unchained_note = " (a shutdown marker without a chain link is there, but the chain never saw it, so it does not count)"
     times = sorted(T(m) for m in msgs)
     first_other = min((T(m) for m in msgs if m.topic != SESSION_TOPIC), default=None)
@@ -96,7 +105,10 @@ def check_completeness(log: LogFile, chain: ChainResult, gap_threshold_ns: int =
             expl = f"crash: recorder restarted at {fmt_rel(b, start)} and noted that session {after.get('prev_session_id') or '?'} ended unexpectedly"
         else:
             expl = None
-        g = Gap(a, b, expl)
+        clock = not expl and any(x <= a and b <= y for x, y in getattr(log.skips, "run_on", ()))
+        if clock:
+            expl = "the senders' own numbers run on without a hole, so nothing that they sent is missing. The clock was set forward, or the whole robot was asleep"
+        g = Gap(a, b, expl, clock)
         r.gaps.append(g)
         if expl:
             F.append(Finding("GAP_EXPLAINED", "L2", "info", f"no messages from {fmt_rel(a, start)} to {fmt_rel(b, start)} ({fmt_dur(b - a)}); explained: {expl}", a, b))
@@ -104,7 +116,7 @@ def check_completeness(log: LogFile, chain: ChainResult, gap_threshold_ns: int =
             F.append(Finding("GAP_UNEXPLAINED", "L2", "warn", f"no messages from {fmt_rel(a, start)} to {fmt_rel(b, start)} ({fmt_dur(b - a)}); this log has no session markers that could explain it", a, b))
         else:
             untrusted = marker_near(END_MARKERS, a)
-            F.append(Finding("GAP_UNEXPLAINED", "L2", "fail", f"no messages from {fmt_rel(a, start)} to {fmt_rel(b, start)} ({fmt_dur(b - a)}); no shutdown marker before it and no crash note after it" + (unchained_note if untrusted else ""), a, b))
+            F.append(Finding("GAP_UNEXPLAINED", "L2", "fail", f"no messages from {fmt_rel(a, start)} to {fmt_rel(b, start)} ({fmt_dur(b - a)}); no shutdown marker before it and no crash note after it" + (unchained_note if untrusted else "") + unbroken(a, b), a, b))
 
     # How does the log end?
     end_marker = marker_near(END_MARKERS, end)

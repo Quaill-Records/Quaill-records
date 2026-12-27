@@ -1,4 +1,4 @@
-"""Somebody's account of who drove, held against an ordinary log (quaill/claims.py): a log with no Quaill channels at all.
+"""Somebody's account of who drove, held against an ordinary log (quaill/claims.py): a log with no Quaill Records channels at all.
 Run: python tests/check_claims.py [path to an events.jsonl, only to see that it is read]
 """
 import json
@@ -17,7 +17,7 @@ bad = 0
 
 
 def ordinary(path, defect, name="/assist/cmd_vel", most=False, planner=False):
-    """the demo drive, a human at 01:00-01:30 (and hidden at 06:00-06:20), with every Quaill channel left out"""
+    """the demo drive, a human at 01:00-01:30 (and hidden at 06:00-06:20), with every Quaill Records channel left out"""
     if name != "/teleop/cmd_vel":
         G.GEN_MSG_DEFS[name] = G.GEN_MSG_DEFS["/cmd_vel"]
     R = [G.Rec(r.t, r.order, name if r.topic == "/teleop/cmd_vel" else r.topic, r.payload) for r in plain(defect, 600.0, 1, G.DEFAULT_START) if not r.topic.startswith("/quaill/")]

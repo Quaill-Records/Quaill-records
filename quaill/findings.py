@@ -1,6 +1,7 @@
 """Finding records and time formatting shared by every check."""
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
@@ -20,6 +21,19 @@ class Finding:
         return asdict(self)
 
 
+# line ends, terminal commands, and the marks that turn the direction of writing around
+_UNSEEN = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff\U000e0000-\U000e007f]")
+LONGEST = 4000  # characters in a line of a report; the longest line of a real one so far has about 600
+
+
+def clean(line: str) -> str:
+    """One line of a report. Names and notes in it come from the log, and whoever made the log could otherwise begin new lines with
+    them, such as a false result, or hide the ones that follow. Such characters are shown, not obeyed."""
+    line = _UNSEEN.sub(lambda m: m[0].encode("unicode_escape", "surrogatepass").decode(), line)
+    line = re.sub("[\\s\u2800\u3164\uffa0\u115f\u1160]{40,}", lambda m: f" [{len(m[0])} spaces] ", line)  # these would push the rest onto a line of its own
+    return line if len(line) <= LONGEST else f"{line[:LONGEST]} ... ({len(line) - LONGEST} more characters)"
+
+
 def fmt_rel(t_ns: int | None, start_ns: int) -> str:
     """mm:ss (or h:mm:ss) relative to the start of the log."""
     if t_ns is None:
@@ -37,7 +51,10 @@ def fmt_rel(t_ns: int | None, start_ns: int) -> str:
 def fmt_abs(t_ns: int | None) -> str:
     if t_ns is None:
         return "-"
-    dt = datetime.fromtimestamp(t_ns / NS, tz=timezone.utc)
+    try:
+        dt = datetime.fromtimestamp(t_ns / NS, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):  # a time in no year that has a name
+        return f"{t_ns / NS:.0f} s after 1970"
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{(t_ns % NS) // 1_000_000:03d}Z"
 
 

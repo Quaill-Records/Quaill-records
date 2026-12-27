@@ -3,8 +3,8 @@
   "version": "0.0.1",
   "status": "draft mapping, not an official schema",
   "title": "Germany StVFernLV Anlage 3: data a remote-driven vehicle must record (in force 1 Dec 2025)",
-  "source": "https://www.gesetze-im-internet.de/stvfernlv/anlage_3.html and §15. Items A1-A15 and events E1-E6 paraphrase the German list; the topic/field mapping onto MCAP is Quaill's draft and needs a German-reading reviewer.",
-  "notes": "The law names the remote driver (certificate). GDPR is handled by a mandatory DPIA, not by leaving the field out. Retention: delete no later than 3 years after remote operation ends. Data goes to the KBA, authorities, and third parties with a legal claim. The law has no tamper-protection clause; the hash chain + witness here is Quaill's addition, graded separately.",
+  "source": "https://www.gesetze-im-internet.de/stvfernlv/anlage_3.html and §15. Items A1-A15 and events E1-E6 paraphrase the German list; the topic/field mapping onto MCAP is Quaill Records' draft and needs a German-reading reviewer.",
+  "notes": "The law names the remote driver (certificate). GDPR is handled by a mandatory DPIA, not by leaving the field out. Retention: delete no later than 3 years after remote operation ends. Data goes to the KBA, authorities, and third parties with a legal claim. The law has no tamper-protection clause; the hash chain + witness here is Quaill Records' addition, graded separately.",
   "items": [
     { "id": "A1", "name": "Vehicle identification number", "topic": "/stvfernlv/vehicle", "fields": ["vin"] },
     { "id": "A2", "name": "Position (lat/long 5 decimals, altitude, direction changes)", "topic": "/stvfernlv/telemetry", "fields": ["position.lat", "position.lon", "position.alt", "position.heading"] },

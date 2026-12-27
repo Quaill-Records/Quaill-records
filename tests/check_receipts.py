@@ -80,6 +80,9 @@ try:
     assert "that link is in this file" in f.message, f.message
     assert rep.chain.receipts and rep.chain.receipts[0]["status"] == "valid"
     print("ok: witness with one receipt -> RECEIPT_VALID, exit 0:", f.message)
+    f = next((x for x in rep.findings if x.code == "RECEIPT_LATE"), None)  # this fixture was stamped four days after the logged time
+    assert f and f.severity == "warn", [x.code for x in rep.findings]
+    print("ok: stamped days later -> RECEIPT_LATE, a warning")
 
     hit[0]["rfc3161"] = {"tsa": meta["tsa"], "tsr_der_hex": bytes(bad).hex()}
     wpath.write_text(json.dumps(w), encoding="utf-8")

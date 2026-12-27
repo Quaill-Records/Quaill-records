@@ -306,7 +306,7 @@ A_ACT1, A_TD, A_DEACT1, A_ACT2, A_EM_START, A_EM_END, A_DEACT2 = 20.0, 150.0, 15
 
 def alks_records(defect: str | None, duration: float, seed: int, start: int, pubkey_hex: str | None = None) -> list[Rec]:
     # A car with an automated lane keeping system (UN R157). The DSSAD occurrence list is one topic; the
-    # control reports next to it say the same thing in the Quaill layout (the driver is a seat, not a name).
+    # control reports next to it say the same thing in the Quaill Records layout (the driver is a seat, not a name).
     import datetime
 
     rng = random.Random(seed)
@@ -649,7 +649,7 @@ def write_container(out: str, entries: list[Entry], encoder: Encoder, container:
 
 
 def generate_ros1(out: str, duration: float = 60.0, start: int = DEFAULT_START) -> dict:
-    """A plain ROS 1 bag with no Quaill channels: /chatter (std_msgs/String) and /cmd_vel (Twist) at 10 Hz."""
+    """A plain ROS 1 bag with no Quaill Records channels: /chatter (std_msgs/String) and /cmd_vel (Twist) at 10 Hz."""
     from rosbags.rosbag1 import Writer
     from rosbags.typesys import Stores, get_typestore
 
@@ -671,7 +671,7 @@ def generate_ros1(out: str, duration: float = 60.0, start: int = DEFAULT_START) 
         w.write(c1, t, ts.serialize_ros1(String(data=f"tick {k}"), String.__msgtype__))
         w.write(c2, t, ts.serialize_ros1(Twist(linear=Vector3(x=0.5, y=0.0, z=0.0), angular=Vector3(x=0.0, y=0.0, z=0.1)), Twist.__msgtype__))
     w.close()
-    return {"bag": str(p), "scenario": "ros1-plain", "messages": 2 * n, "description": "plain ROS 1 bag, no Quaill channels"}
+    return {"bag": str(p), "scenario": "ros1-plain", "messages": 2 * n, "description": "plain ROS 1 bag, no Quaill Records channels"}
 
 
 def generate(out: str, scenario: str = "delivery", defect: str | None = None, witness: bool = True, seed: int = 1, duration: float | None = None, start: int = DEFAULT_START, encoding: str = "json", container: str = "mcap", sign: bool = True, key_type: str = ED25519) -> dict:

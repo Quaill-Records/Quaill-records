@@ -1,4 +1,4 @@
-"""Fake robot + Quaill sidecars. Drive with teleop_twist_keyboard (or scripted_teleop) in another terminal.
+"""Fake robot + Quaill Records sidecars. Drive with teleop_twist_keyboard (or scripted_teleop) in another terminal.
 `config:=/path/to.yaml` overrides the sidecars' config (default: quaill_recorder/config/default.yaml)."""
 import os
 

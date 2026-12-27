@@ -4,6 +4,7 @@ import pathlib
 import bisect
 import random
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from quaill.checks.stick import follow_stick, stick_timed, stick_timing
@@ -80,58 +81,60 @@ def drive(seed, driven, seconds=300, moved=True, invert=False, mirror=None, time
     return stick, Trace(all={"/m": out})
 
 
-def count(name, want, timing=None, **o):
+def one_shape(job):
+    seed, timing, o = job
+    stick, tr = drive(seed, **o)
+    hit = follow_stick(stick, tr, [(0, o.get("seconds", 300) * NS)])
+    wrong = bool(hit) and timing is not None and (stick_timing(stick, tr, hit[1])[0] == "caused") != (timing == "caused")
+    wrong += bool(hit) and bool(o["driven"]) and any(not any(a < d1 * NS + 6 * NS and b > d0 * NS - 6 * NS for d0, d1 in o["driven"]) for a, b in hit[1])
+    return bool(hit), wrong
+
+
+def one_timed(job):
+    seed, _, o = job
+    stick, tr = drive(seed, **o)
+    t = stick_timed(stick, tr, [(0, o.get("seconds", 300) * NS)])
+    hit = bool(t and t[3])
+    return hit, hit and not any(a < d1 * NS + 2 * NS and b > d0 * NS - 2 * NS for a, b, _ in t[3] for d0, d1 in o["driven"])
+
+
+def count(name, want, timing=None, rule=one_shape, **o):
     """timing: also require this verdict from stick_timing on every hit"""
     global bad
-    got = wrong = 0
     N = 40
-    for seed in range(N):
-        stick, tr = drive(seed, **o)
-        hit = follow_stick(stick, tr, [(0, o.get("seconds", 300) * NS)])
-        if hit and timing is not None:
-            wrong += (stick_timing(stick, tr, hit[1])[0] == "caused") != (timing == "caused")
-        got += bool(hit)
-        wrong += bool(hit) and bool(o["driven"]) and any(not any(a < d1 * NS + 6 * NS and b > d0 * NS - 6 * NS for d0, d1 in o["driven"]) for a, b in hit[1])
+    rows = list(pool.map(rule, [(seed, timing, o) for seed in range(N)], chunksize=3))
+    got, wrong = sum(a for a, _ in rows), sum(b for _, b in rows)
     ok = want(got) and not wrong
     bad += not ok
-    print("ok:" if ok else "FAIL:", f"{name}: warned in {got}/{N} drives, wrong place or wrong timing verdict {wrong}")
+    print("ok:" if ok else "FAIL:", f"{name}: warned in {got}/{N} drives, wrong place or wrong timing verdict {wrong}", flush=True)
 
 
-count("stick drives all the time", lambda g: g >= 38, driven=[(0, 300)])
-count("stick drives 60 s of 300", lambda g: g >= 36, driven=[(100, 160)])
-count("the same, axis reversed", lambda g: g >= 36, driven=[(100, 160)], invert=True)
-count("stick drives 30 s of 300", lambda g: g >= 20, driven=[(100, 130)])
-count("stick drives 60 s, timing says the stick made the commands", lambda g: g >= 36, timing="caused", driven=[(100, 160)])
-count("the same, robot's clock anywhere against the stick", lambda g: g >= 36, timing="caused", driven=[(100, 160)], phase=None)
-count("KNOWN GAP a person copies the robot 0.2 s AHEAD on an unhooked stick (still warned; timing must not say the stick made the commands)", lambda g: True, timing="not shown", driven=[], mirror=0.2, phase=None)
-count("HONEST a person copies the robot 0.3 s behind on an unhooked stick", lambda g: g == 0, driven=[], mirror=-0.3, phase=None)
-count("teleop node on its own timer: still warned, timing does not claim the stick made the commands", lambda g: g >= 36, timing="not shown", driven=[(100, 160)], timer=True)
-count("remote operator, 1 s behind over the internet, drives 60 s", lambda g: g >= 36, driven=[(100, 160)], delay=1.0)
-count("HONEST nobody touches the stick", lambda g: g == 0, driven=[], moved=False)
-count("HONEST stick moved for 5 min, never forwarded", lambda g: g == 0, driven=[])
-count("HONEST stick moved for 30 min, never forwarded", lambda g: g == 0, driven=[], seconds=1800)
 def timed(name, want, **o):
     """the timing-only rule: commands made by the stick, found without the 10 s shape match"""
-    global bad
-    got = wrong = 0
-    N = 40
-    for seed in range(N):
-        stick, tr = drive(seed, **o)
-        t = stick_timed(stick, tr, [(0, o.get("seconds", 300) * NS)])
-        hit = bool(t and t[3])
-        got += hit
-        wrong += hit and not any(a < d1 * NS + 2 * NS and b > d0 * NS - 2 * NS for a, b, _ in t[3] for d0, d1 in o["driven"])
-    ok = want(got) and not wrong
-    bad += not ok
-    print("ok:" if ok else "FAIL:", f"timing only, {name}: found in {got}/{N} drives, wrong place {wrong}")
+    count(f"timing only, {name}", want, rule=one_timed, **o)
 
 
-timed("stick drives three 4 s turns (too short for the shape match)", lambda g: g >= 36, driven=[(50, 54), (120, 124), (200, 204)])
-timed("stick drives 60 s", lambda g: g >= 36, driven=[(100, 160)])
-timed("HONEST a person copies the robot 0.2 s AHEAD on an unhooked stick", lambda g: g == 0, driven=[], mirror=0.2, phase=None)
-timed("HONEST a person copies the robot 0.3 s behind on an unhooked stick", lambda g: g == 0, driven=[], mirror=-0.3, phase=None)
-timed("HONEST stick moved for 5 min, never forwarded", lambda g: g == 0, driven=[])
-timed("HONEST robot's clock locked to the stick's beat, stick idle", lambda g: g == 0, driven=[], moved=False, phase=0.001)
-timed("KNOWN GAP teleop node on its own timer: timing cannot see it", lambda g: g == 0, driven=[(100, 160)], timer=True)
-print("ok: stick" if not bad else f"{bad} FAILED")
-raise SystemExit(bool(bad))
+if __name__ == "__main__":
+    pool = ProcessPoolExecutor()
+    count("stick drives all the time", lambda g: g >= 38, driven=[(0, 300)])
+    count("stick drives 60 s of 300", lambda g: g >= 36, driven=[(100, 160)])
+    count("the same, axis reversed", lambda g: g >= 36, driven=[(100, 160)], invert=True)
+    count("stick drives 30 s of 300", lambda g: g >= 20, driven=[(100, 130)])
+    count("stick drives 60 s, timing says the stick made the commands", lambda g: g >= 36, timing="caused", driven=[(100, 160)])
+    count("the same, robot's clock anywhere against the stick", lambda g: g >= 36, timing="caused", driven=[(100, 160)], phase=None)
+    count("KNOWN GAP a person copies the robot 0.2 s AHEAD on an unhooked stick (still warned; timing must not say the stick made the commands)", lambda g: True, timing="not shown", driven=[], mirror=0.2, phase=None)
+    count("HONEST a person copies the robot 0.3 s behind on an unhooked stick", lambda g: g == 0, driven=[], mirror=-0.3, phase=None)
+    count("teleop node on its own timer: still warned, timing does not claim the stick made the commands", lambda g: g >= 36, timing="not shown", driven=[(100, 160)], timer=True)
+    count("remote operator, 1 s behind over the internet, drives 60 s", lambda g: g >= 36, driven=[(100, 160)], delay=1.0)
+    count("HONEST nobody touches the stick", lambda g: g == 0, driven=[], moved=False)
+    count("HONEST stick moved for 5 min, never forwarded", lambda g: g == 0, driven=[])
+    count("HONEST stick moved for 30 min, never forwarded", lambda g: g == 0, driven=[], seconds=1800)
+    timed("stick drives three 4 s turns (too short for the shape match)", lambda g: g >= 36, driven=[(50, 54), (120, 124), (200, 204)])
+    timed("stick drives 60 s", lambda g: g >= 36, driven=[(100, 160)])
+    timed("HONEST a person copies the robot 0.2 s AHEAD on an unhooked stick", lambda g: g == 0, driven=[], mirror=0.2, phase=None)
+    timed("HONEST a person copies the robot 0.3 s behind on an unhooked stick", lambda g: g == 0, driven=[], mirror=-0.3, phase=None)
+    timed("HONEST stick moved for 5 min, never forwarded", lambda g: g == 0, driven=[])
+    timed("HONEST robot's clock locked to the stick's beat, stick idle", lambda g: g == 0, driven=[], moved=False, phase=0.001)
+    timed("KNOWN GAP teleop node on its own timer: timing cannot see it", lambda g: g == 0, driven=[(100, 160)], timer=True)
+    print("ok: stick" if not bad else f"{bad} FAILED")
+    raise SystemExit(bool(bad))

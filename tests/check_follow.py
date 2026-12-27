@@ -1,0 +1,52 @@
+"""python tests/check_follow.py   Does the arm follow its commands in every episode the way it does in the others?"""
+import math, random, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from quaill.checks.follow import follow, told
+
+bad = 0
+
+
+def check(name, ok, saw=""):
+    global bad
+    bad += not ok
+    print("ok   " if ok else "FAIL ", name, "" if ok else str(saw)[:300])
+
+
+def batch(holes=(), change=lambda e, i, c: c, late=lambda e: 3, press=(), eps=12, n=300, joints=4):
+    """an arm that is where it was sent three frames later, 2% short and with a little noise"""
+    R, A, S, E = random.Random(4), [], [], []
+    for e in range(eps):
+        w = [[(R.uniform(5, 30), R.uniform(0.01, 0.06), R.uniform(0, 6)) for _ in range(3)] for _ in range(joints)]
+        go = [[sum(a * math.sin(f * i + p) for a, f, p in w[j]) for j in range(joints)] for i in range(-20, n)]
+        for i in range(n):
+            s = [0.98 * go[20 + i - late(e)][j] + R.gauss(0, 0.05) for j in range(joints)]
+            if e in press and 60 < i < 130:
+                s[1] = min(s[1], 5.0)
+            A.append(tuple(change(e, i, go[20 + i])))
+            S.append(tuple(s))
+            E.append(e)
+    for i in holes:
+        S[i] = ()
+    return follow(A, S, E)
+
+
+r = batch()
+check("an arm that follows alike everywhere: nothing said", r and r["usual_lag"] == 3 and not told(r), r)
+r = batch(holes=(0, 700, 701))
+check("positions that weren't numbers, also the very first: no crash, nothing said", r and not told(r), r)
+r = batch(change=lambda e, i, c: [x / 2 for x in c] if e == 5 else c)
+check("commands stored at half the scale", {x[0] for x in r["scale"]} == {5} and all(1.9 < x[2] < 2.1 for x in r["scale"]) and "200% as far" in str(told(r)), r)
+r = batch(change=lambda e, i, c: [c[0], c[1] + 15, *c[2:]] if e == 7 else c)
+check("one joint with another zero", [x[:2] for x in r["zero"]] == [[7, 1]] and abs(r["zero"][0][2] + 14.7) < 0.5 and not r["scale"], r)
+r = batch(late=lambda e: 9 if e == 2 else 3)
+check("one episode that lags six frames more", r["delay"] == [[2, 6]] and "6 frames later" in str(told(r)), r)
+r = batch(press=(4,))
+check("an arm that presses on something for a while isn't accused", not told(r), r)
+r = batch(change=lambda e, i, c: [x / 2 for x in c] if e < 5 else c)
+check("nearly half of them different: no usual, no list, but the number is there", not r["scale"] and r.get("scale_many", 0) >= 5, r)
+check("commands that are changes, not places: not judged", batch(change=lambda e, i, c: [math.cos(i / 7 + j) for j in range(len(c))]) is None)
+check("too few episodes, no commands, other widths: not judged", batch(eps=4) is None and follow([], [], []) is None and follow([(1.0,)], [(1.0, 2.0)], [0]) is None)
+print("\nfollow ok" if not bad else f"\n{bad} FAILED")
+sys.exit(bool(bad))

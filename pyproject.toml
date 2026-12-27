@@ -3,8 +3,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "quaill"
-version = "0.0.3"
+name = "quaill-records"
+version = "0.0.4"
 description = "Open checker for robot logs: who was in control, was it edited, what's missing."
 readme = "README.md"
 license = "Apache-2.0"
@@ -20,6 +20,7 @@ dependencies = [
     "ruamel.yaml>=0.18",
     "asn1crypto>=1.5",
 ]
+optional-dependencies = { arms = ["pyarrow>=18", "h5py>=3.12"] }
 keywords = ["robotics", "ros2", "mcap", "rosbag", "logging", "audit"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",

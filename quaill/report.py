@@ -6,8 +6,9 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .checks.owncmd import hint
 from .engine import Report
-from .findings import NS, fmt_abs, fmt_dur, fmt_rel
+from .findings import NS, clean, fmt_abs, fmt_dur, fmt_rel
 from .mcapio import CHAIN_TOPIC
 
 
@@ -34,6 +35,16 @@ def _size(n: int) -> str:
     return f"{n:.1f} GB"
 
 
+def _text(lines: list[str]) -> str:
+    return "\n".join(map(clean, lines))
+
+
+def unchecked(rep: Report) -> str:
+    """which of the main questions this log left open, in words, or nothing"""
+    g = rep.grades()
+    return " and ".join(k.split()[1] for k in ("L1 integrity", "L2 control") if g.get(k) == "NOT ASSESSABLE")
+
+
 def render_text(rep: Report) -> str:
     L: list[str] = []
     prof = rep.profile
@@ -42,13 +53,15 @@ def render_text(rep: Report) -> str:
     L.append(f"file     {rep.path}")
     if rep.error:
         L.append(f"result   UNREADABLE (exit 2): {rep.error}")
-        return "\n".join(L)
+        return _text(L)
     log = rep.log
     assert log is not None
     L.append(f"kind     {log.kind}")
     L.append(f"sha256   {log.sha256}" + (f"  (over {len(log.files)} files)" if len(log.files) > 1 else ""))
     L.append(f"witness  {rep.witness_path or 'none supplied'}" + ("  (found next to the log: the log holder's word, not an outside witness)" if rep.witness_from_log else ""))
     L.append(f"pubkey   {rep.pubkey_path or 'none supplied (signatures checked against the key announced in the bag, if any)'}" + ("  (found next to the log: the log holder's word, not a trusted key)" if rep.pubkey_from_log else ""))
+    if rep.setup:
+        L.append(f"setup    {rep.setup.words()}")
     if rep.tsa_cert_path:
         L.append(f"tsa cert {rep.tsa_cert_path}")
     chans = len(log.topic_counts)
@@ -67,6 +80,8 @@ def render_text(rep: Report) -> str:
             notes["L1 integrity"] = f"chain of {len(c.links):,} links, " + ("witnessed to the end" if c.complete_per_witness else f"witnessed through {fmt_rel(c.witnessed_through_time, log.start) if c.witnessed_through_time else '?'}")
         else:
             notes["L1 integrity"] = f"chain of {len(c.links):,} links, no outside witness"
+        if c.open_points:
+            notes["L1 integrity"] += "; " + "; ".join(c.open_points)
     ct = rep.control
     if ct and ct.present:
         notes["L2 control"] = f"{len(ct.handovers)} handover(s)"
@@ -143,8 +158,14 @@ def render_text(rep: Report) -> str:
         L.append("  none")
     L.append("")
     verdict = {0: "MEETS CHECKS", 1: "DOES NOT MEET CHECKS", 2: "UNREADABLE"}[rep.exit_code]
+    if rep.exit_code == 0 and (rest := unchecked(rep)):  # "meets checks" would read as an answer to these
+        verdict = f"NOTHING FAILED, but {rest} could not be checked"
+    if rep.exit_code == 0 and any(f.code == "SETUP_LEFT_OUT" for f in rep.format_findings):
+        verdict += ", IF THE SETUP FILE IS RIGHT"
     L.append(f"result   {verdict} (exit {rep.exit_code})")
-    return "\n".join(L)
+    if prof and not any(t.startswith("/quaill/") for t in log.topic_counts) and prof["name"] == "quaill-control":
+        L.append("note     this is an ordinary log without Quaill Records' own topics, so those items cannot be there. To see when a person was driving: quaill drove <log>")
+    return _text(L)
 
 
 def render_json(rep: Report) -> dict:
@@ -186,9 +207,11 @@ def render_json(rep: Report) -> dict:
                 "witness_present": bool(rep.chain and rep.chain.witness_present),
                 "witnessed_through_seq": rep.chain.witnessed_through_seq if rep.chain else None,
                 "truncated": bool(rep.chain and rep.chain.truncated),
+                "open_points": rep.chain.open_points if rep.chain else [],
                 "receipts": rep.chain.receipts if rep.chain else [],
             },
             "tsa_cert": rep.tsa_cert_path,
+            **({"setup": rep.setup.to_dict()} if rep.setup else {}),
             "profile_items": rep.profile_result.items if rep.profile_result else [],
             "findings": [f.to_dict() for f in rep.findings],
         }
@@ -196,9 +219,168 @@ def render_json(rep: Report) -> dict:
     return d
 
 
+DROVE_WHY = {
+    "stick": "commands made by the joystick on {stick}",
+    "shared": "commands of the robot and the joystick on {stick} added together",
+    "steps": "speeds spaced like the positions of a gamepad's stick; that joystick is not in this log",
+    "told": "commands on a topic that only a person steers with, by the setup file",
+    "arm": "the robot copied a second arm, {stick}, that somebody was probably moving",
+}
+JOIN_NS = 2_000_000_000
+
+
+SETUP = ("SETUP_NOT_IN_LOG", "SETUP_NOT_USED", "SETUP_LEFT_OUT")
+STATED = ("FILE_NOT_FINALIZED", "MESSAGES_TAKEN_OUT", "PIECE_CUT_OUT", "PIECE_MAY_BE_GONE", "CLOCK_WAS_SET", "STAMPS_STEP_AHEAD", "DROVE_ON", "READINGS_COPIED", "MOVEMENT_DISAGREES", "PROBABLY_SIMULATED", "NUMBERS_MISSING", "DATABASE_HAD_MORE", "NOT_IN_ITS_OWN_LIST", "COUNTS_DIFFER", "WRITTEN_BY_A_SCRIPT")
+
+
+def drove_rows(rep: Report) -> list[tuple[int, int, str, str, str]]:
+    """The stretches in which a person seems to have driven, joined where they are less than 2 s apart."""
+    out: list[tuple[int, int, str, str, str]] = []
+    for a, b, topic, why, stick in sorted(rep.control.driven if rep.control else []):
+        if out and a - out[-1][1] <= JOIN_NS:
+            x = out[-1]
+            out[-1] = (x[0], max(x[1], b), *x[2:])
+        else:
+            out.append((a, b, topic, why, stick))
+    return out
+
+
+def drove_numbers(rep: Report) -> dict | None:
+    """How much of the driving a person did, as far as the commands show it. None when the log doesn't show when the robot was being driven."""
+    moving = rep.control.moving if rep.control else []
+    total = sum(b - a for a, b in moving)
+    if not total:
+        return None
+    rows = drove_rows(rep)
+    hand = sum(max(0, min(b, y) - max(a, x)) for a, b, *_ in rows for x, y in moving)
+    longest = 0
+    edges = [(None, moving[0][0])] + [(a, b) for a, b, *_ in rows] + [(moving[-1][1], None)]
+    for (_, a), (b, _) in zip(edges, edges[1:]):
+        longest = max(longest, sum(max(0, min(b, y) - max(a, x)) for x, y in moving))
+    return {"driving_ns": total, "person_ns": hand, "takeovers": len(rows), "longest_without_person_ns": longest}
+
+
+def number_lines(n: dict) -> list[str]:
+    if not n["takeovers"]:
+        return [f"  driving time          {fmt_dur(n['driving_ns'])}", "  by a person           none found (not the same as none)"]
+    hours = n["driving_ns"] / 3.6e12
+    rate = f", {n['takeovers'] / hours:.1f} per hour of driving" if hours >= 1 / 6 else ""  # a rate from a few minutes says little
+    return [
+        f"  driving time          {fmt_dur(n['driving_ns'])}",
+        f"  by a person           {fmt_dur(n['person_ns'])} ({100 * n['person_ns'] / n['driving_ns']:.1f}%)",
+        f"  times a person drove  {n['takeovers']}{rate}",
+        f"  longest without one   {fmt_dur(n['longest_without_person_ns'])} of driving",
+    ]
+
+
+def drove_total(reps: list[Report]) -> dict:
+    """The same numbers over several logs. Logs that can't give them are counted, not hidden."""
+    parts = [n for r in reps if (n := None if r.error or (r.control and r.control.present) else drove_numbers(r))]
+    out = {k: sum(p[k] for p in parts) for k in ("driving_ns", "person_ns", "takeovers")}
+    return {**out, "longest_without_person_ns": max((p["longest_without_person_ns"] for p in parts), default=0), "logs": len(reps), "logs_counted": len(parts)}
+
+
+def render_drove_total(reps: list[Report]) -> str:
+    t = drove_total(reps)
+    L = [f"ALL LOGS: {t['logs_counted']} of {t['logs']} counted"]
+    if t["logs_counted"] < t["logs"]:
+        L.append("  Not counted: logs that can't be read, that carry their own control reports, or that don't show when the robot was being driven.")
+    if t["driving_ns"]:
+        L += number_lines(t)
+        L.append("  Only what these logs show. Logs that were left out, and driving the checker can't see, are not in here.")
+    return _text(L)
+
+
+def drove_json(rep: Report) -> dict:
+    if rep.error or rep.log is None:
+        return {"log": rep.path, "error": rep.error}
+    log = rep.log
+    return {
+        "log": rep.path,
+        "sha256": log.sha256,
+        "start_ns": log.start,
+        "end_ns": log.end,
+        **({"setup": rep.setup.to_dict()} if rep.setup else {}),
+        "control_reports": bool(rep.control and rep.control.present),
+        "person_driving": [{"start_ns": a, "end_ns": b, "commands": topic, "evidence": why, "joystick": stick or None} for a, b, topic, why, stick in drove_rows(rep)],
+        "numbers": drove_numbers(rep),
+        "planned_in_steps": rep.control.planned if rep.control else [],
+        "facts": [{"code": f.code, "message": f.message} for f in [*(f for f in rep.format_findings if f.code in (*STATED, *SETUP)), *(rep.control.findings if rep.control else [])] if f.code != "CONTROL_ABSENT"],
+    }
+
+
+def render_drove(rep: Report) -> str:
+    if rep.error or rep.log is None:
+        return clean(f"UNREADABLE: {rep.error}")
+    log, ct = rep.log, rep.control
+    L = [f"{rep.path}   {fmt_dur(log.end - log.start)}", *([rep.setup.words()] if rep.setup else []), *(f"{f.message[0].upper()}{f.message[1:]}." for f in rep.format_findings if f.code in SETUP), ""]
+    if ct and ct.present:
+        for f in rep.format_findings:
+            if f.code in STATED and f.severity == "fail":
+                L += [f"THIS LOG WAS CHANGED. {f.message[0].upper()}{f.message[1:]}.", ""]
+        L.append("This log has its own control reports. Who was in control, and whether the commands agree: quaill verify <log>")
+        return _text(L)
+    rows = drove_rows(rep)
+    if rows:
+        L.append(f"A PERSON WAS PROBABLY DRIVING in {len(rows)} stretch{'es' if len(rows) > 1 else ''}, {fmt_dur(sum(b - a for a, b, *_ in rows))} in all:")
+        for a, b, topic, why, stick in rows:
+            L.append(f"  {fmt_rel(a, log.start)} - {fmt_rel(b, log.start)}   {topic}: {DROVE_WHY[why].format(stick=stick)}")
+        if any(why in ("stick", "shared") for *_, why, _ in rows):
+            L.append("That goes by joystick-type messages. Software can send them too, and in a log that wasn't sealed they can be added later.")
+        L += ["", "Outside these stretches nothing here shows a person driving. That is not proof the robot drove itself."]
+    elif ct and ct.doubts:
+        L.append("CAN'T TELL whether a person was driving. Something looks like it, and there is another explanation:")
+        L += [f"  {f.message[0].upper()}{f.message[1:]}." for f in ct.findings if f.code == "DRIVER_UNCLEAR"]
+    elif ct and ct.stick_loose:
+        L.append(f"CAN'T TELL. The joystick-type messages on {', '.join(sorted({t for _, _, t in ct.stick_loose}))} changed for {fmt_dur(sum(b - a for a, b, _ in ct.stick_loose))}, and this log has no drive command that could be matched to them. If they came from a joystick and reached the motors, a person was driving then:")
+        L += [f"  {fmt_rel(a, log.start)} - {fmt_rel(b, log.start)}" for a, b, _ in ct.stick_loose[:12]] + ([f"  and {len(ct.stick_loose) - 12} more"] if len(ct.stick_loose) > 12 else [])
+    elif ct and ct.planned and not ct.wheels:
+        p = ct.planned[0]
+        L.append(f"SOFTWARE PROBABLY MOVED THE ARM. The motion on {p['topic']} jolts every {p['steps']} messages ({p['seconds']:.2g} s), over and over: it was worked out in pieces of that length. Many learned policies do that, and no recording of a person did so far.")
+        if p["without"]:
+            L.append("The beat is missing here. A person may have taken over, or the arm stood still, or something else moved it:")
+            L += [f"  {fmt_rel(a, log.start)} - {fmt_rel(b, log.start)}" for a, b in p["without"][:12]] + ([f"  and {len(p['without']) - 12} more"] if len(p["without"]) > 12 else [])
+        if bare := [t for t in ct.arms if t not in {x["topic"] for x in ct.planned}]:
+            L.append(f"No such mark is on {', '.join(bare[:4])}{f' and {len(bare) - 4} more' if len(bare) > 4 else ''}: that may only repeat or measure the same motion, or something else moved it.")
+        L.append("It can be put into a file on purpose, and it doesn't show who started the software.")
+    elif ct and ct.arms and not ct.wheels:
+        L.append("CAN'T TELL. This log has moving joints and no drive commands. A person moving an arm is recognized in one way only: a second, measured arm that the robot copied. None was found.")
+        L.append("A person with a SpaceMouse, a VR controller, a teach pendant, or a second arm that wasn't recorded would look the same as software.")
+    elif ct and not ct.wheels:
+        L.append("CAN'T TELL. This log has no drive commands of a kind that this tool reads, so there is nothing in it that could show who was driving.")
+        if own := hint(log):
+            L.append(own)
+    else:
+        L.append(f"NO SIGN OF A PERSON DRIVING was found in the commands{', IF THE SETUP FILE IS RIGHT' if any(f.code == 'SETUP_LEFT_OUT' for f in rep.format_findings) else ''}. That is not proof the robot drove itself.")
+    if ct and ct.arms and ct.wheels and not any(why == "arm" for *_, why, _ in rows):
+        L.append("This is about its driving only. The log also has a moving arm, and who moved that can't be told.")
+    numbers = drove_numbers(rep)
+    if numbers:
+        L += ["", "In numbers, as far as the commands show:", *number_lines(numbers), ""]
+    L.append("Not visible: keyboards pressed a few times, an unrecorded joystick whose commands were rounded, smoothed in an unusual way or got noise added, commands that were never recorded.")
+    rest = [f for f in rep.format_findings if f.code in STATED] + [f for f in (ct.findings if ct else []) if f.code in ("COMMAND_SOURCES", "STICK_REPEATS") or f.code == "DRIVER_UNCLEAR" and rows] + [f for f in (rep.sources.findings if rep.sources else []) if f.code != "SOURCE" or len(rep.sources.programs) <= 12] + [f for f in (rep.motion.findings if rep.motion else []) if f.code in ("MOTION_UNEXPLAINED", "MOTION_WHILE_STOPPED") or f.code == "MOTION_NOT_COMPARABLE" and not any(x.code == "MOTION_WHILE_STOPPED" for x in rep.motion.findings)]
+    hurt = [f for f in rest if f.severity == "fail" and f.code in STATED]
+    if hurt:  # whatever the commands say, a part of them is gone
+        L[1:1] = ["", "THIS LOG WAS CHANGED. " + " ".join(f"{f.message[0].upper()}{f.message[1:]}." for f in hurt), "So what follows is only about what is left in it."]
+        rest = [f for f in rest if f not in hurt]
+    maybe = [f for f in rest if f.code in ("PIECE_MAY_BE_GONE", "STAMPS_STEP_AHEAD", "DROVE_ON")]
+    if maybe and not hurt:  # nobody should have to scroll for it
+        L[1:1] = ["", ("MESSAGES MAY BE MISSING FROM THIS LOG. " if all(f.code == "PIECE_MAY_BE_GONE" for f in maybe) else "A PIECE MAY HAVE BEEN CUT OUT OF THIS LOG. ") + " ".join(f"{f.message[0].upper()}{f.message[1:]}." for f in maybe), "What follows is only about what is left in it."]
+        rest = [f for f in rest if f not in maybe]
+    twice = [f for f in rest if f.code == "READINGS_COPIED"]
+    if twice:
+        L[1:1] = ["", "PART OF THIS LOG'S SENSOR DATA IS A COPY OF ANOTHER PART. " + " ".join(f"{f.message}." for f in twice)]
+        rest = [f for f in rest if f not in twice]
+    if rest:
+        L += ["", "Also worth a look:"]
+        L += [f"  {fmt_rel(f.t_start, log.start) + ('-' + fmt_rel(f.t_end, log.start) if f.t_end != f.t_start else '') + '  ' if f.t_start is not None and f.t_end is not None else ''}{f.message}" for f in rest[:12]]
+    L += ["", "This works from patterns in the commands and can be wrong. Software that publishes joystick messages looks like a person."]
+    return _text(L)
+
+
 def render_who(rep: Report, at: str) -> str:
     if rep.error or rep.log is None:
-        return f"UNREADABLE: {rep.error}"
+        return clean(f"UNREADABLE: {rep.error}")
     log = rep.log
     t = parse_time(at, log.start)
     ct = rep.control
@@ -243,4 +425,4 @@ def render_who(rep: Report, at: str) -> str:
             lines.append("  Integrity: chain intact; no outside witness supplied.")
     else:
         lines.append("  Integrity: no chain in this log; edits cannot be ruled out.")
-    return "\n".join(lines)
+    return _text(lines)

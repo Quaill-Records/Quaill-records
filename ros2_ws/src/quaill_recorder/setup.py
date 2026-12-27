@@ -26,6 +26,8 @@ setup(
         "console_scripts": [
             "chain = quaill_recorder.chain_node:main",
             "control_mode = quaill_recorder.control_mode_node:main",
+            "watch = quaill_recorder.watch_node:main",
+            "sources = quaill_recorder.sources_node:main",
         ],
     },
 )
