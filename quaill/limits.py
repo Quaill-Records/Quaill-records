@@ -8,6 +8,7 @@ real log above them can unpack it first and check the result.
 from __future__ import annotations
 
 import bz2
+import io
 import os
 import re
 import shutil
@@ -139,24 +140,49 @@ def unpack_file(src: Path, dst: Path) -> None:
 
 
 def limited_mcap() -> None:
-    """The MCAP package unpacks a chunk to whatever size it has. This puts the limit in between, once."""
+    """The MCAP package unpacks a chunk to whatever size it has. This puts the limit in between, once. Where it unpacks differs from one version
+    of the package to the next (1.7 moved it), so a tiny log is read first: a version that goes past the limit isn't used."""
     from dataclasses import replace
 
-    from mcap import stream_reader
+    from mcap import reader, stream_reader
 
-    own = stream_reader.get_chunk_data_stream
-    if getattr(own, "limited", False):
+    if getattr(stream_reader, "limited", False):
         return
+    seen = []
 
-    def limited(chunk, *a, **k):
-        if chunk.compression in ("zstd", "lz4"):
-            chunk = replace(chunk, compression="", data=unpacked(chunk.compression, chunk.data, chunk.uncompressed_size))
-        if chunk.compression == "" and chunk.data.startswith(bytes(9)):
-            raise ValueError("damaged: zeros instead of a record")
-        return own(chunk, *a, **k)
+    def limit(own):
+        def limited(chunk, *a, **k):
+            seen.append(1)
+            if chunk.compression in ("zstd", "lz4"):
+                chunk = replace(chunk, compression="", data=unpacked(chunk.compression, chunk.data, chunk.uncompressed_size))
+            if chunk.compression == "" and chunk.data.startswith(bytes(9)):
+                raise ValueError("damaged: zeros instead of a record")
+            return own(chunk, *a, **k)
 
-    limited.limited = True
-    stream_reader.get_chunk_data_stream = limited
+        return limited
+
+    name = "_get_chunk_data" if hasattr(stream_reader, "_get_chunk_data") else "get_chunk_data_stream"
+    if hasattr(stream_reader, name):
+        new = limit(getattr(stream_reader, name))
+        for module in (stream_reader, reader):  # each may hold its own copy of the name
+            if hasattr(module, name):
+                setattr(module, name, new)
+    for one in (reader.SeekingReader, reader.NonSeekingReader):
+        seen.clear()
+        if len(list(one(io.BytesIO(_tiny_mcap())).iter_messages())) != 1 or not seen:
+            raise UnreadableLog("this version of the mcap package unpacks logs in a way that Quaill Records doesn't know, so a file made to do harm couldn't be stopped. Install another one: pip install \"mcap<1.8\"")
+    stream_reader.limited = True
+
+
+def _tiny_mcap() -> bytes:
+    from mcap.writer import CompressionType, Writer
+
+    f = io.BytesIO()
+    w = Writer(f, compression=CompressionType.NONE)
+    w.start()
+    w.add_message(w.register_channel("/x", "json", 0), 1, b"{}", 1)
+    w.finish()
+    return f.getvalue()
 
 
 class Sound:

@@ -370,5 +370,22 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:  # what the s
     # blanks of every kind can push a forged line onto a line of its own
     say(all(len(clean("a" + c * 300 + "b")) < 40 for c in " \u00a0\u3000\u2003\u3164\u2800"), "long blanks of any kind are shortened")
     say(all(c not in clean(f"a{c}b") for c in "\u061c\u202e\u200b\u2066\ufeff"), "marks that turn or hide writing are shown, not obeyed")
+# a version of the mcap package that unpacks somewhere else must not read anything
+code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from mcap import reader
+reader.SeekingReader.iter_messages = reader.NonSeekingReader.iter_messages = lambda self, *a, **k: iter([1])
+from quaill.limits import limited_mcap
+from quaill.mcapio import UnreadableLog
+for _ in range(2):
+    try:
+        limited_mcap()
+        print("read")
+    except UnreadableLog as e:
+        print("refused", e)
+"""
+got = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True)
+say(got.stdout.count("refused") == 2 and "read\n" not in got.stdout, "a version of the mcap package that goes past the limit isn't used", (got.stdout, got.stderr[-300:]))
 print("\nhostile ok" if not bad else f"\n{bad} FAILED")
 raise SystemExit(bool(bad))
