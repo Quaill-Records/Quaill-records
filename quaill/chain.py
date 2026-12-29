@@ -35,6 +35,7 @@ MOVE_TOLERANCE = 2 * NS  # a message may sit this far in bag time from where its
 LATE_START = 10 * NS  # a beginning shorter than this that isn't in the file is what `ros2 bag record` leaves out when both are started together
 UNSEEN_TAIL = 60 * NS  # the recorder writes a witness head every 10 s; more than this without one, and the witness doesn't speak for the end
 LATE_RECEIPT = 3600 * NS  # an outside stamp this long after the message it is for says little about the time in between
+SOURCES_TOPIC = "/quaill/sources"  # which programs were connected (checks/sources.py)
 NOT_EXPECTED_CHAINED = {"/rosout", "/parameter_events"}  # ROS plumbing that nobody chains
 DEFAULT_OPERATOR_PATTERNS = ["*teleop*", "*joy*", "*remote*", "*manual*", "*operator*"]  # topics that carry a human's commands (checks/control.py uses the same list)
 
@@ -81,6 +82,7 @@ class ChainResult:
     matched_time: dict[tuple[str, int], int] = field(default_factory=dict)  # (session, seq) -> log_time of the matched message
     signed_time: dict[int, int] = field(default_factory=dict)  # id(message) -> where its signed recv_time places it on the bag's clock
     moved: int = 0  # messages whose bag log_time disagrees with that placement
+    unlinked_ids: set[int] = field(default_factory=set)  # id(message) without a link, on a topic and at a time that the chain covered
     matched_ids: set[int] = field(default_factory=set)  # id(message) of every message a link was paired with (any session, clock steps or not)
     chained_topics: set[str] = field(default_factory=set)  # topics the chain holds at least one link for: the chain node was subscribed to them
     witness_present: bool = False
@@ -621,7 +623,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
                 "fail",
                 f"{len(moved_msgs)} message(s) carry a bag log time that disagrees with the signed recorder time by up to {worst / NS:.1f} s ("
                 + "; ".join(f"{len(ts)} on {t}, {_span(ts, start)}" for t, ts in sorted(by_topic_m.items()))
-                + "): the times in the file were changed after recording, or the bag's clock stepped on its own; the control and completeness timelines use the signed times"
+                + "): the times in the file were changed after recording, or the bag's clock stepped on its own, or one of the two ran on simulated time (use_sim_time) and the other didn't; the control and completeness timelines use the signed times"
                 + (", so what the file says about who was in control cannot be read as written" if decisive else "; what the file shows at those times cannot be read as written"),
                 min(min(ts) for ts in by_topic_m.values()),
                 max(max(ts) for ts in by_topic_m.values()),
@@ -760,6 +762,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
     inserted: dict[str, list[int]] = defaultdict(list)
     latched = 0
     restart_markers = 0
+    r.unlinked_ids = {id(m) for m in unchained if any(lo < m.log_time < hi for lo, hi in covered.get(m.topic, []))}
     for m in unchained:
         if m.topic == SESSION_TOPIC and m.log_time <= earliest_matched + ORDER_TOLERANCE:
             latched += 1  # START / CRASH_NOTE are latched: a bag that starts late still receives them, without their links
@@ -767,7 +770,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
         if m.topic == SESSION_TOPIC and any(f - ORDER_TOLERANCE <= m.log_time <= f + ORDER_TOLERANCE for f in restart_starts):
             restart_markers += 1  # a restarted recorder publishes CRASH_NOTE and START before it chains its own session topic
             continue
-        if m.topic in (CONTROL_TOPIC, SESSION_TOPIC) and any(lo < m.log_time < hi for lo, hi in covered.get(m.topic, [])):
+        if m.topic in (CONTROL_TOPIC, SESSION_TOPIC, SOURCES_TOPIC) and id(m) in r.unlinked_ids:
             inserted[m.topic].append(m.log_time)
             continue
         counts[m.topic] += 1
@@ -782,7 +785,7 @@ def verify_chain(log: LogFile, witness: dict | None, trusted_pub: str | None = N
                 "L1",
                 "fail",
                 f"{len(ts)} message(s) on {topic} have no chain link although the chain was running then ({_span(ts, start)}): added after the fact, or never seen by the chain node; "
-                "the control timeline cannot be read as written",
+                + ("such a list is not used" if topic == SOURCES_TOPIC else "the control timeline cannot be read as written"),
                 min(ts),
                 max(ts),
             )

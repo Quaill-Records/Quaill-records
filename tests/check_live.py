@@ -1,5 +1,6 @@
 """The live watcher (quaill/live.py) on simulated drives, fed the way the ROS 2 node feeds it; run: python tests/check_live.py"""
 import json
+import math
 import pathlib
 import random
 import sys
@@ -92,5 +93,44 @@ if __name__ == "__main__":
     say(sum(r[0] for r in d) == 0, f"HONEST robot reports the human truthfully: {sum(r[0] for r in d)} alerts in {N} drives")
     e = [run(drive(s, ignored=True)[0])[0] for s in range(5)]
     say(sum(map(len, e)) == 0, f"HONEST the stick makes commands and the robot follows its planner instead: {sum(map(len, e))} alerts in 5 drives")
+
+    def push(at, long, through=True, secs=60, smooth=0.0, plan_until=1e9):
+        """20 Hz: a planner on /plan, a stick pushed once, /cmd_vel sending whoever has control"""
+        out, v = [], (0.0, 0.0)
+        for k in range(secs * 20):
+            t = k / 20
+            on = at <= t < at + long
+            a = (0.9 - 0.31 * ((t * 7) % 1), 0.7 - 1.1 * ((t * 3) % 1)) if on else (0.0, 0.0)
+            p = (0.4 + 0.1 * math.sin(t / 3), 0.3 * math.sin(t / 5 + 1))
+            v = tuple(x + (1 - smooth) * (y - x) for x, y in zip(v, (0.5 * a[0], 0.8 * a[1]) if on and through else p))
+            b = lambda x: twist((0.0, 0.0, x[1], x[0], 0.0, 0.0))  # noqa: B023
+            ns = 1_790_000_000 * NS + int(t * NS)
+            out += [(ns, "/joy", "sensor_msgs/msg/Joy", json.dumps({"axes": [0.0, a[1], a[0]], "buttons": [0]}).encode()), (ns + 600_000, "/teleop", "geometry_msgs/msg/Twist", b((0.5 * a[0], 0.8 * a[1]))), (ns + 900_000, "/cmd_vel", "geometry_msgs/msg/Twist", b(v))]
+            if t < plan_until:
+                out.append((ns + 700_000, "/plan", "geometry_msgs/msg/Twist", b(p)))
+        return out
+
+    def feed(rows, back=0.0, at=30.0, **o):
+        """as the node does it: messages and looks by the robot's clock, which is set back by `back` seconds at `at`"""
+        w, out, first, nxt = LiveWatch(**o), [], rows[0][0], rows[0][0] + 2 * NS
+        clock = lambda t: t - int(back * NS) if t >= first + int(at * NS) else t
+        for t, topic, kind, data in rows:
+            while t >= nxt:
+                out += w.look(clock(nxt))
+                nxt += 2 * NS
+            w.add(clock(t), topic, "json", kind, data)
+        return out + w.look(clock(nxt)), w
+
+    al = [feed(push(30, d), **known)[0] for d in (0.5, 0.7, 1.0)]
+    say(all(any(a.kind == "stick" for a in x) for x in al), f"a push of half a second that the motors got to the digit is called out: {[[a.kind for a in x] for x in al]}")
+    al = [feed(push(30, d, through=False), **known)[0] for d in (0.5, 0.7, 1.0, 4.0)]
+    say(not any(al), f"HONEST the same pushes, ignored by the robot: {sum(map(len, al))} alerts")
+    al = [feed(push(a, 3), **known)[0] for a in (0, 1, 2)]
+    say(all(al), f"somebody drives in the very first seconds: {[len(x) for x in al]} alerts")
+    say(not any(feed(push(a, 3, through=False), **known)[0] for a in (0, 1, 2)), "HONEST a stick is played with in the first seconds and the robot ignores it: nothing")
+    say(not any(a.kind == "stick" for s in (0.7, 0.9) for a in feed(push(30, 4, through=False, smooth=s), **known)[0]), "HONEST the planner is smoothed on the way, the stick ignored: at most \"unclear\"")
+    for back in (0.2, 3, 3600):
+        al, w = feed(push(45, 4), back, **known)
+        say(any(a.kind == "stick" for a in al) and sum(map(len, w.commands.values())) < 4000, f"the robot's clock is set back by {back} s: the watcher goes on and calls out the next push ({len(al)} alerts)")
     print("ok: live" if not bad else f"{bad} FAILED")
     raise SystemExit(bool(bad))

@@ -31,7 +31,7 @@ from .checks.leadarm import may_be_arm
 from .checks.stickmotor import may_be_motor
 from .checks.trace import MAX_BYTES, may_be_command
 from .checks.stated import fewer, holes, sender_stamp, skips, yaml_counts, yaml_types
-from .limits import SPARE, Budget, Sound, here, limited_mcap, outside, unpack_file, unpacked, within
+from .limits import SPARE, WHOLE, Budget, Sound, here, limited_mcap, outside, unpack_file, unpacked, within
 from .mcapio import CHAIN_TOPIC, CONTROL_TOPIC, MAGIC, MSG_DEFS, SESSION_TOPIC, LogFile, Msg, UnreadableLog, message_hash
 
 QUAILL_TOPICS_SET = {CHAIN_TOPIC, CONTROL_TOPIC, SESSION_TOPIC, "/quaill/sources"}
@@ -167,7 +167,7 @@ def _iter_mcap(p: Path, keep: set[str], message_zstd: bool = False):
         f.seek(max(0, size - 8))
         tail = f.read(8)
     magic_ok = head == MAGIC
-    limited_mcap()
+    limited_mcap(size)
     budget = Budget(size)
     finalized = tail == MAGIC and size > 16
 
@@ -181,7 +181,7 @@ def _iter_mcap(p: Path, keep: set[str], message_zstd: bool = False):
             data = bytes(message.data)
             if message_zstd:
                 data = unpacked("zstd", data)
-            budget.spend(data)
+            budget.spend(data, 1)
             topic = channel.topic
             msgs.append(
                 Msg(
@@ -207,6 +207,8 @@ def _iter_mcap(p: Path, keep: set[str], message_zstd: bool = False):
             summary = reader.get_summary()
             has_summary = summary is not None
             if summary and summary.chunk_indexes:
+                if len({c.chunk_start_offset for c in summary.chunk_indexes}) < len(summary.chunk_indexes):
+                    raise UnlistedPart("the file's own index names the same part more than once")
                 lost = _unlisted(p, {c.chunk_start_offset for c in summary.chunk_indexes})
                 if lost:
                     raise UnlistedPart(f"the file's own index leaves out {lost} part(s) that hold messages")
@@ -223,6 +225,8 @@ def _iter_mcap(p: Path, keep: set[str], message_zstd: bool = False):
         try:
             from mcap.reader import NonSeekingReader
 
+            limited_mcap(size)
+            budget = Budget(size)
             with p.open("rb") as f:
                 collect(NonSeekingReader(Sound(f)), False)
         except UnreadableLog:
@@ -286,7 +290,7 @@ def what_is(p: Path) -> str:
     return ""
 
 
-MOST_YAML = 20_000_000  # bytes; the longest one seen has a few hundred thousand
+MOST_YAML = 2_000_000  # bytes; the longest one seen has a few hundred thousand
 
 
 def _load_metadata(p: Path) -> dict:
@@ -297,7 +301,7 @@ def _load_metadata(p: Path) -> dict:
         from ruamel.yaml import YAML
 
         text = yp.read_text(encoding="utf-8") if yp.stat().st_size < MOST_YAML else ""
-        if not text or len(re.findall(r"<<|!!", text)) > 20:  # a few such words can stand for more lists than fit into memory; no recorder writes them
+        if not text or len(re.findall(r"<<|!!", text)) > 20 or re.search(r"^\ufeff?%", text, re.M):  # a few such words can stand for more lists than fit into memory, and a line with % turns on the old rules, by which 1:10:10 is one number; no recorder writes them
             raise ValueError("not as a recorder writes it" if text else "it is empty, or far too long")
         d = YAML(typ="safe").load(text)
     except Exception as e:
@@ -394,6 +398,43 @@ def _open_db3(p: Path) -> sqlite3.Connection:
     return con
 
 
+MOST_TOPICS = 100_000
+
+
+def _counted(p: Path) -> int:
+    """How many messages the database holds. The pages of a damaged or made-up file can lead back to themselves, and SQLite would walk them for
+    ever: then the numbers of the rows don't rise. NOT INDEXED: by way of the table, because an index can be made up as well."""
+    with closing(_open_db3(p)) as con:
+        n, before = 0, None
+        for (i,) in con.execute("SELECT rowid FROM messages NOT INDEXED"):
+            if before is not None and i <= before:
+                raise UnreadableLog("its pages lead back to themselves, so it is damaged, or was made to keep a reader busy")
+            n, before = n + 1, i
+    return n
+
+
+def _topics(con) -> list[tuple]:
+    rows = con.execute("SELECT id, name, type, serialization_format FROM topics NOT INDEXED LIMIT ?", (MOST_TOPICS + 1,)).fetchall()
+    if len(rows) > MOST_TOPICS:
+        raise UnreadableLog(f"it lists more than {MOST_TOPICS:,} topics, as no robot has")
+    return rows
+
+
+def _messages(con, n: int, size: int):
+    """(topic's number, time, bytes) of the n messages, in the order of time"""
+    budget, rows = Budget(size), "SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp, id"
+    if any("TEMP B-TREE" in str(x) for x in con.execute(f"EXPLAIN QUERY PLAN {rows}")):  # no index: SQLite would first write every message to the disk, sorted
+        one = "SELECT topic_id, timestamp, data FROM messages WHERE rowid = ?"
+        found = (con.execute(one, r).fetchone() for r in con.execute("SELECT rowid FROM messages NOT INDEXED ORDER BY timestamp, id").fetchall())
+    else:
+        found = con.execute(rows)
+    for k, (i, ts, raw) in enumerate(found):
+        if k >= n:
+            raise UnreadableLog("its index lists more messages than there are, so it is damaged, or was made to keep a reader busy")
+        raw = budget.spend(bytes(raw), 1)  # rows can share their bytes, too
+        yield i, int(ts), budget.spend(unpacked("zstd", raw)) if raw[:4] == ZSTD_MAGIC else raw  # packed one by one; no metadata.yaml tells us in a single file, so sniff
+
+
 SIDE_WORDS = "; the recorder never closed this log: what it left in {} was read and is part of the file hash"
 
 
@@ -465,12 +506,14 @@ def _read_rosbag2_dir(p: Path, keep: set[str]) -> LogFile:
                     if cmode == "file":
                         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                             unpack_file(f, Path(td) / "log.db3")
+                            n = _counted(Path(td) / "log.db3")
                             a, b = _holes(Path(td) / "log.db3")
-                            for row in _rows(Path(td) / "log.db3", types):
+                            for row in _rows(Path(td) / "log.db3", types, n):
                                 take(*row)
                     else:
+                        n = _counted(f)
                         a, b = _holes(f)
-                        for row in _rows(f, types):
+                        for row in _rows(f, types, n):
                             take(*row)
                     gone, freed = gone + a, freed + b
         except UnreadableLog:
@@ -489,16 +532,14 @@ def _read_rosbag2_dir(p: Path, keep: set[str]) -> LogFile:
 
 
 # ---------------------------------------------------------------- single .db3 ----------------------------------------------------------------
-def _rows(p: Path, types: dict[str, tuple[str, str]]):
+def _rows(p: Path, types: dict[str, tuple[str, str]], n: int):
     """(topic, type, encoding, time, bytes) of every message in the database. Never by way of metadata.yaml: ROS and most readers silently skip a topic
     that this text file doesn't name, or names with another type, so whoever takes the joystick out of it would hide it. Fills types."""
-    budget = Budget(p.stat().st_size)
     with closing(_open_db3(p)) as con:
-        topics = {i: (name, mtype, fmt or "cdr") for i, name, mtype, fmt in con.execute("SELECT id, name, type, serialization_format FROM topics")}
+        topics = {i: (name, mtype, fmt or "cdr") for i, name, mtype, fmt in _topics(con)}
         types.update({n: (t, f) for n, t, f in topics.values()})
-        for i, ts, raw in con.execute("SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp, id"):
-            raw = bytes(raw)
-            yield *topics.get(i, (f"topic#{i}", "", "cdr")), int(ts), budget.spend(unpacked("zstd", raw)) if raw[:4] == ZSTD_MAGIC else raw
+        for i, ts, raw in _messages(con, n, p.stat().st_size):
+            yield *topics.get(i, (f"topic#{i}", "", "cdr")), ts, raw
 
 
 def _holes(p: Path) -> tuple[list, int]:
@@ -512,17 +553,13 @@ def _holes(p: Path) -> tuple[list, int]:
 def _read_sqlite_file(p: Path, keep: set[str]) -> LogFile:
     try:
         with _settled([p]) as (at,), closing(_open_db3(at)) as con:
-            topics = {row[0]: (row[1], row[2], row[3]) for row in con.execute("SELECT id, name, type, serialization_format FROM topics")}
-            rows = con.execute("SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp, id")
+            n = _counted(at)
+            topics = {row[0]: (row[1], row[2], row[3]) for row in _topics(con)}
             msgs: list[Msg] = []
             counts: Counter = Counter()
             gone, freed = _holes(at)
-            budget = Budget(p.stat().st_size)
-            for topic_id, ts, data in rows:
+            for topic_id, ts, data in _messages(con, n, at.stat().st_size):
                 name, mtype, fmt = topics.get(topic_id, (f"topic#{topic_id}", "", "cdr"))
-                data = bytes(data)
-                if data[:4] == ZSTD_MAGIC:  # message-level compression; no metadata.yaml to tell us, so sniff
-                    data = budget.spend(unpacked("zstd", data))
                 counts[name] += 1
                 schema_text = TYPE_DEFS.get(mtype)
                 msgs.append(
@@ -557,12 +594,14 @@ def _bag1_fields(h: bytes) -> dict[str, bytes]:
 
 
 BAG1_MAX_RECORD = 1 << 30
+BAG1_WHOLE = WHOLE // 4  # ROS 1 also packs with bz2, which unpacks fifty times as slowly
 
 
 def _salvage_rosbag1(p: Path):
     """(topic, type, time, bytes) for every message before the cut. A recorder that was killed never wrote the index
     a ROS 1 bag is normally opened through; the messages are still there, one after another. Raises nothing on a cut."""
     conns: dict[bytes, tuple[str, str]] = {}
+    budget = Budget(p.stat().st_size, BAG1_WHOLE)
 
     def take(h, d):
         op = h.get("op", b"\0")[0]
@@ -594,6 +633,7 @@ def _salvage_rosbag1(p: Path):
             if h.get("op") != b"\x05":
                 m = take(h, d)
                 if m:
+                    budget.spend(b"", 1)
                     yield m
                 continue
             try:
@@ -601,8 +641,12 @@ def _salvage_rosbag1(p: Path):
                 d = unpacked(kind.decode("latin1"), d)
             except Exception:
                 continue  # one damaged chunk; the next may be whole
+            budget.spend(d)
             inner = io.BytesIO(d)
             while (r2 := record(inner.read)) is not None:
+                if "op" not in r2[0]:  # no record is without it: zeros, or damage
+                    break
+                budget.spend(b"", 1)
                 m = take(*r2)
                 if m:
                     yield m
@@ -615,12 +659,41 @@ def _headed(definition: str) -> bool:
     return first[0] in ("Header", "std_msgs/Header", "roslib/Header")
 
 
+class _Chunks:
+    """The library unpacks a chunk again whenever the order of time comes back to it. The last few are kept here, and all together have a limit."""
+
+    def __init__(self, size: int):
+        self.budget, self.last = Budget(size, BAG1_WHOLE), {}
+
+    def unpack(self, kind: str, b: bytes) -> bytes:
+        if kind == "none":
+            return self.budget.spend(b)
+        key = hashlib.sha256(b).digest()
+        if key in self.last:
+            out = self.last.pop(key)
+        else:
+            out = self.budget.spend(unpacked(kind, b))
+            while self.last and sum(map(len, self.last.values())) + len(out) > 1 << 26 or len(self.last) > 63:
+                self.last.pop(next(iter(self.last)))
+        self.last[key] = out
+        return out
+
+
 def _read_rosbag1(p: Path, keep: set[str]) -> LogFile:
     try:
-        from rosbags.rosbag1 import Reader
+        from rosbags.rosbag1 import Reader as Plain
         from rosbags.rosbag1.reader import bz2_decompress, lz4_decompress
     except Exception as e:  # pragma: no cover
         raise UnreadableLog(f"reading ROS 1 bags needs the 'rosbags' package: {e}") from e
+
+    class Reader(Plain):
+        def read_chunk_info(self):
+            c = super().read_chunk_info()
+            if c.pos in (seen := self.__dict__.setdefault("named", set())):  # its index would be read again each time
+                raise ValueError("the bag's list of chunks names the same one twice")
+            seen.add(c.pos)
+            return c
+
     msgs: list[Msg] = []
     counts: Counter = Counter()
     numbers: dict[str, list[tuple[int, int]]] = {}
@@ -628,13 +701,12 @@ def _read_rosbag1(p: Path, keep: set[str]) -> LogFile:
     cut = None
     try:
         with Reader(p) as r:
-            names = {bz2_decompress: "bz2", lz4_decompress: "lz4"}
+            names, chunks, budget = {bz2_decompress: "bz2", lz4_decompress: "lz4"}, _Chunks(p.stat().st_size), Budget(p.stat().st_size)
             for at, c in r.chunks.items():  # with a limit on what they unpack to
-                if kind := names.get(c.decompressor):
-                    r.chunks[at] = c._replace(decompressor=partial(unpacked, kind))
+                r.chunks[at] = c._replace(decompressor=partial(chunks.unpack, names.get(c.decompressor, "none")))
             for conn, ts, raw in r.messages():
                 topic = conn.topic
-                data = bytes(raw)
+                data = budget.spend(bytes(raw), 1)
                 counts[topic] += 1
                 if conn.id not in headed:
                     headed[conn.id] = _headed(str(getattr(conn.msgdef, "data", conn.msgdef)))
@@ -650,6 +722,8 @@ def _read_rosbag1(p: Path, keep: set[str]) -> LogFile:
             for topic, mtype, ts, data in _salvage_rosbag1(p):
                 counts[topic] += 1
                 msgs.append(Msg(topic=topic, log_time=ts, publish_time=ts, sequence=counts[topic], hash=message_hash(topic, data), data=data if topic in keep or worth_keeping(topic, "ros1", mtype, data) else None, encoding="ros1", schema_name=mtype, motion=measured_motion("ros1", mtype, data), felt=measured_imu("ros1", mtype, data), placed=measured_place("ros1", mtype, data)))
+        except UnreadableLog:
+            raise
         except Exception:
             pass  # whatever came before the damage is kept
         if not msgs:

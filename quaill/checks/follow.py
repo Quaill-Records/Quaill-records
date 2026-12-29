@@ -134,6 +134,29 @@ def follow(actions, states, episodes) -> dict | None:
     return out
 
 
+def stands_still(actions, states, episodes, fps=0.0) -> dict[int, tuple[int, int]]:
+    """{episode: (frame, how many)}: for a second or more every position repeats the one before to the last digit, while at least two commands go
+    a good part of the way they ever go. What they do in its last half second doesn't count, because an arm starts later
+    than its commands. Only the longest such piece of an episode. One joint alone isn't named: a gripper that holds something does that."""
+    if len(actions) != len(states) or not any(states):
+        return {}
+    ways = []
+    for x in zip(*actions[:: max(1, len(actions) // 20000)]):
+        x = sorted(x)
+        ways.append(x[int(0.99 * (len(x) - 1))] - x[int(0.01 * (len(x) - 1))])
+    out, i, least, begins = {}, 0, max(30, round(fps)), 0
+    while i < len(states):
+        if i and episodes[i] != episodes[i - 1]:
+            begins = i
+        k = i + 1
+        while k < len(states) and states[i] and states[k] == states[i] and episodes[k] == episodes[i]:
+            k += 1
+        if k - i >= least and k - i > out.get(episodes[i], (0, 0))[1] and sum(w > 0 and max(x) - min(x) > 0.25 * w for x, w in zip(zip(*actions[i : k - max(15, least // 2)]), ways)) >= 2:
+            out[episodes[i]] = (i - begins, k - i)
+        i = k
+    return out
+
+
 def told(f: dict | None) -> dict:
     """{episode: [sentences]}"""
     out: dict = {}

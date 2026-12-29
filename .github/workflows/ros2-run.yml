@@ -58,7 +58,7 @@ jobs:
           "$HOME/qenv/bin/python" tests/check_hashes.py
           # three at a time; all of them run, also when one fails
           mkdir -p checked
-          printf '%s\n' hostile chain heeded setup receipts trace motion claims stick stickfed stickpush stickgrid stickblend armgrid leadarm plain sources flight ardupilot dji closed seams gaps hdf5 rlds zarr delivery stated recount phone follow pasted inner twins dim owncmd stickmotor drove sidefiles live cutbag p256 |
+          printf '%s\n' hostile chain heeded setup receipts trace motion claims stick stickfed stickpush stickgrid stickblend armgrid leadarm plain sources flight ardupilot dji closed seams gaps hdf5 rlds zarr delivery stated recount phone follow pasted inner twins dim owncmd stickmotor drove sidefiles live table usage sidecar cutbag p256 |
             xargs -P 3 -I{} sh -c '"$HOME/qenv/bin/python" tests/check_{}.py > checked/{}.txt 2>&1 || echo {} >> failed.txt'
           for f in checked/*.txt; do echo "== $f"; cat "$f"; done
           "$HOME/qenv/bin/pip" list 2>/dev/null | grep -iE "^(mcap|rosbags|zstandard|cryptography|numpy|pyarrow|h5py) "

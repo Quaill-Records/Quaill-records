@@ -138,6 +138,18 @@ else:
                 rows[700] = (bad_value, *rows[700][1:])
                 x = ask(rows, arm) if where == "command" else ask(aim, rows)
                 say(x.get("not_numbers") == 1 and not x["damaged_files"] and x["can_tell"] == plain["can_tell"] and "isn't a number" in render_dataset(x), f"one {what} value in a {where}: said, and the rest is still checked ({x.get('error') or x['not_numbers']})")
+                say(x.get("holes") == {1: 1}, f"and in which episode ({x.get('holes')})")
+        x = ask(aim, [(math.nan, *v[1:]) if i < 1600 else v for i, v in enumerate(arm)])
+        say(x["holes"] == {0: 500, 1: 500, 2: 500, 3: 100}, f"a column that has no number in more than half of the frames is left out, and still said ({x['holes']})")
+        x = ask(aim, [(math.nan, *arm[0][1:]), *arm[1:]])
+        say(x["missing_time"] is not None and x["missing_time"]["answer"] == plain["missing_time"]["answer"] and x["mixed"] == plain["mixed"], "one bad value in the very first frame doesn't stop the other checks")
+        own_way = [tuple(v + rnd.gauss(0, 0.01) for v in p) for p in arm]
+        say(not ask(own_way, [*arm[:700], (math.nan, *arm[700][1:]), *arm[701:]]).get("error"), "nor does one in data without a device's steps end the program")
+        turn = sorted(range(3000), key=lambda i: (i % 500, i // 500))  # every episode's first row, then every second one
+        twice = lambda v: [v[i % 500] if i >= 2500 else v[i] for i in range(3000)]  # noqa: E731  the last episode is the first again
+        a, s = twice(aim), twice(arm)
+        x, y = ask(a, s), ask([a[i] for i in turn], [s[i] for i in turn], [i // 500 for i in turn])
+        say(x["repeated"] == y["repeated"] == [[0, 5]] and x["missing_time"] == y["missing_time"] and x["episodes"] == y["episodes"], f"rows of the episodes in turn, not one after the other: the same answer ({y['repeated']})")
         x = ask(aim, [(*v, math.nan) for v in arm])
         say(not x.get("error") and x["can_tell"] == plain["can_tell"], "a column that is never a number is left out")
         tiny = [tuple(v + rnd.gauss(0, 1e-7) for v in p) for p in arm]

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 
+from ..older import sumprod
 from .stretched import stretched
 
 MOVING, ALIKE, EVEN = 1.0, 0.9, 0.7  # the steps before and after: big enough, in the same direction, of about the same size
@@ -54,14 +55,14 @@ def double_steps(states, steps=None) -> tuple[list[tuple[int, float]], int]:
         if not (la and lb) or min(la, lb) <= EVEN * max(la, lb):
             continue
         a, b, m = v[t - 1], v[t + 1], v[t]
-        if math.sumprod(a, b) <= ALIKE * la * lb:
+        if sumprod(a, b) <= ALIKE * la * lb:
             continue
         e = [(x + y) / 2 for x, y in zip(a, b)]
         le = math.hypot(*e)
         if le <= MOVING or sum(abs(x) > 0.25 for x in e) < 3:
             continue
         seen += 1
-        dot = math.sumprod(m, e)
+        dot = sumprod(m, e)
         if dot > TIMES * le * le and dot > SAME_WAY * le * size[t] and size[t] > STANDS_OUT * max(la, lb, size[t - 2], size[t + 2]) and all(size[max(0, t - 3) : t + 4]):  # a reading that got stuck catches up with a larger step: nothing is missing there
             found.append((t, dot / (le * le)))
     return found, seen
@@ -146,7 +147,7 @@ def leaps(runs) -> list[tuple[int, int, float]]:
                 continue
             m = [b - a for a, b in zip(r[t], r[t + 1])]
             stays = [b - a for a, b in zip(middle(r[t - 3 : t + 1]), middle(r[t + 1 : t + 5]))]
-            if math.sumprod(m, stays) > 0.7 * math.sumprod(m, m) and sum(abs(x) > 0.15 * max(map(abs, m)) for x in m) >= 2:
+            if sumprod(m, stays) > 0.7 * sumprod(m, m) and sum(abs(x) > 0.15 * max(map(abs, m)) for x in m) >= 2:
                 out.append((k, t, z[t] / fast if fast else math.inf))
     return out
 
@@ -154,15 +155,17 @@ def leaps(runs) -> list[tuple[int, int, float]]:
 def missing_time(states, episodes) -> dict | None:
     """None: no measured positions. "answer": "missing", "none found" or "can't tell".
     Judged BLOCK episodes at a time, so that a bad day doesn't drown in a large dataset."""
-    if not states or not states[0]:
+    if not any(states):
         return None
-    runs, names, i = [], [], 0
+    runs, names, i, seen = [], [], 0, {}
     while i < len(states):
         k = i
         while k < len(states) and episodes[k] == episodes[i] and len(states[k]) == len(states[i]):
             k += 1
-        runs.append(states[i:k])
-        names.append(episodes[i])
+        if states[i]:  # none: a value there wasn't a number
+            runs.append(states[i:k])
+            names.append((episodes[i], seen.get(episodes[i], 0)))  # an episode with such a hole comes in several pieces: (episode, the frame a piece starts at)
+        seen[episodes[i]] = seen.get(episodes[i], 0) + k - i
         i = max(k, i + 1)
     turning = jumps_on_paper(runs)
     if turning:
@@ -173,7 +176,8 @@ def missing_time(states, episodes) -> dict | None:
             s = _steps(r)
             a, b = stuck_readings(*s[1:])
             stuck, fresh = stuck + a, fresh + b
-            each.append((e, *double_steps(r, s)))
+            twice, clear = double_steps(r, s)
+            each.append((e, [(e[1] + t, x) for t, x in twice], clear))
     total, bad, blocks = sum(n for _, _, n in each), [], [each[i : i + BLOCK] for i in range(0, len(each), BLOCK)]
     if len(blocks) > 1 and len(blocks[-1]) < BLOCK / 2:
         blocks[-2:] = [blocks[-2] + blocks[-1]]
@@ -194,5 +198,10 @@ def missing_time(states, episodes) -> dict | None:
     made_up = (stretched([p for r in runs for p in r], [k for k, r in enumerate(runs) for _ in r]) or {}).get("every", 0)
     if made_up and not bad:
         answer = "can't tell"  # made-up readings smooth a double step away
-    return {"stretched": made_up, "answer": answer, "double_steps": len(hits) if bad else len(all_hits), "visible": sum(n for _, _, n in chosen) if bad else total, "among": len(chosen) if bad else len(each), "of": len(each), "every": beat and beat[0], "on_the_beat": beat and beat[1],
-            "episodes": {e: [t for t, _ in h] for e, h, _ in (chosen if bad else each) if h}, "stuck": old, "leaps": [(names[k], t) for k, t, _ in leaps(runs)]}
+    where: dict = {}
+    for (e, _), h, _ in chosen if bad else each:
+        if h:
+            where.setdefault(e, []).extend(t for t, _ in h)
+    count = lambda of: len({e for (e, _), *_ in of})
+    return {"stretched": made_up, "answer": answer, "double_steps": len(hits) if bad else len(all_hits), "visible": sum(n for _, _, n in chosen) if bad else total, "among": count(chosen if bad else each), "of": count(each), "every": beat and beat[0], "on_the_beat": beat and beat[1],
+            "episodes": where, "stuck": old, "leaps": [(names[k][0], names[k][1] + t) for k, t, _ in leaps(runs)]}

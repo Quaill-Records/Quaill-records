@@ -1,4 +1,4 @@
-# Quaill Records (v0.0.4)
+# Quaill Records (v0.0.5)
 
 Checks a robot's log and answers three questions:
 
@@ -10,7 +10,7 @@ It is deterministic. No AI inside. Same file, same report; only the last line, w
 
 ## Try it
 
-Python 3.12 or newer. No ROS install needed. Nothing is uploaded.
+Python 3.10 or newer. No ROS install needed. Nothing is uploaded.
 
 ```bash
 pip install quaill-records
@@ -27,7 +27,7 @@ Up to 0.0.3 the package was called `quaill`. If you have that one, run `pip unin
 | A drone's flight log: PX4 `.ulg`, ArduPilot `.bin`, DJI app `.txt` | Who flew when, does the log contradict itself, does time fit the flight, does the file still hold as many bytes as the recorder says it wrote |
 | A robot arm dataset: LeRobot folder, HDF5 (both need `pip install "quaill-records[arms]"`), RLDS/TFRecord or Zarr | Which episodes a person moved, are readings missing, was the arm read as often as stated, copies, commands that say nothing, episodes from another arm, do video and data have the same length, were the numbers changed later |
 
-It says "can't tell" when the log doesn't show it, and that is often the answer. [HOW-IT-DECIDES.md](HOW-IT-DECIDES.md) has the numbers for each check: what it was tried on, how often it was wrong, and what it can't see.
+It says "can't tell" when the log doesn't show it, and that is often the answer. [HOW-IT-DECIDES.md](https://github.com/Quaill-Records/Quaill-records/blob/main/HOW-IT-DECIDES.md) has the numbers for each check: what it was tried on, how often it was wrong, and what it can't see.
 
 ## An example
 
@@ -57,7 +57,8 @@ quaill drove pick
 
 | Command | What it does |
 |---|---|
-| `quaill drove LOG...` | When was a person driving? For ordinary logs, flight logs and arm datasets. Several at once: a folder, or a name with `*`. |
+| `quaill drove LOG...`, or just `quaill LOG` | When was a person driving? For ordinary logs, flight logs and arm datasets. Several at once: a folder, or a name with `*`. |
+| `quaill drove LOG... --csv FILE` | The same, and a table with one row per log for a spreadsheet: how long it drove, how much of that shows a person, how much can't be told. |
 | `quaill drove LOG --said autonomous` | Does the log fit what somebody says? Exit 0 yes, 1 no, 3 nothing against it or can't tell. |
 | `quaill drove LOG --commands TOPIC` | Your robot is steered by a message type of your own? Name that topic (its leading slash may be left out) and it is read like a standard one. |
 | `quaill setup LOG --out robot.json` | Writes a few questions about your robot: which topic reaches the motors, which ones only a person or only software writes. Answer them once. |
@@ -69,12 +70,14 @@ quaill drove pick
 | `quaill verify LOG --json --out report.json` | Machine-readable report. |
 | `quaill verify LOG --claims account.csv` | Hold somebody's account of who was driving against the log's own commands. |
 | `quaill who LOG --at 5:30` | Who was in control at that moment, with the handovers around it. |
-| `quaill gen OUT --defect truncate --encoding cdr --container rosbag2-sqlite` | Write a synthetic log with a planted defect, in a given container. `quaill defects` lists both. |
+| `quaill gen OUT --defect truncate --encoding cdr --container rosbag2-sqlite` | Write a synthetic log with a planted defect, in a given container. `quaill defects` lists both. It never writes over anything. |
 | `quaill profiles` | List the rule sets the checker can load. |
 
 Exit code 0 from `drove` means only that the file was read. Add `--strict` to get 1 for a log that contradicts itself, is damaged, breaks off, stops in the air, has another log behind it, may have had a piece cut out, or probably misses readings.
 
-To see every check work on made-up logs, run `quaill demo demo-logs`. It takes a minute or two, checks 59 cases, and the last line must say `all as expected`.
+Exit codes of `who`: 0 answered, 1 a check of the log failed, 2 it can't be read, 3 no answer. Of `phone`: 0 they agree, 1 they disagree, 2 an error, 3 can't tell.
+
+To see every check work on made-up logs, run `quaill demo demo-logs`. It takes about half a minute, checks 59 cases, and the last line must say `all as expected`.
 
 From a clone of this repository, `pip install -r requirements.txt` and `python -m quaill` work the same way, and
 
@@ -104,13 +107,13 @@ Memory: payload messages keep only a hash and times; bytes are kept for the Quai
 
 ## Other pages
 
-- [HOW-IT-DECIDES.md](HOW-IT-DECIDES.md): every check on ordinary logs, what it was measured on, how often it was wrong, and what it can't see.
-- [RECORDER.md](RECORDER.md): the three channels a robot can record so that edits and gaps show, the ROS 2 programs that write them, and what the demo proves.
-- [THREAT-MODEL.md](THREAT-MODEL.md): who might fake a log, what each check catches against whom, what nothing can catch.
-- [TRADEMARK.md](TRADEMARK.md): how the name may be used; never "certified", "verified", "compliant", "safe".
-- [PRIVACY.md](PRIVACY.md): `operator_ref` is personal data; what a maker or operator should consider before switching the layout on.
+- [HOW-IT-DECIDES.md](https://github.com/Quaill-Records/Quaill-records/blob/main/HOW-IT-DECIDES.md): every check on ordinary logs, what it was measured on, how often it was wrong, and what it can't see.
+- [RECORDER.md](https://github.com/Quaill-Records/Quaill-records/blob/main/RECORDER.md): the three channels a robot can record so that edits and gaps show, the ROS 2 programs that write them, and what the demo proves.
+- [THREAT-MODEL.md](https://github.com/Quaill-Records/Quaill-records/blob/main/THREAT-MODEL.md): who might fake a log, what each check catches against whom, what nothing can catch.
+- [TRADEMARK.md](https://github.com/Quaill-Records/Quaill-records/blob/main/TRADEMARK.md): how the name may be used; never "certified", "verified", "compliant", "safe".
+- [PRIVACY.md](https://github.com/Quaill-Records/Quaill-records/blob/main/PRIVACY.md): `operator_ref` is personal data; what a maker or operator should consider before switching the layout on.
 
-## Not in v0.0.4 yet
+## Not in v0.0.5 yet
 
 - Key registration. The checker trusts a key you hand it; nothing yet ties a key to a robot in a registry or a witness record beyond the per-entry `key_id`.
 - Validation of a timestamp authority's certificate chain. Receipts are checked against the certificate embedded in them or given with `--tsa-cert`; a forged receipt with a self-signed certificate that names a real authority passes unless the real certificate is supplied.
@@ -133,7 +136,7 @@ Memory: payload messages keep only a hash and times; bytes are kept for the Quai
     quaill_recorder\    chain + control_mode sidecar nodes, config, launch
     quaill_demo_robot\  mode_manager, auto_driver, fake_odom, launch
   quaill\
-    cli.py              commands: verify, drove, who, stamp, gen, demo, profiles, defects
+    cli.py              commands: verify, drove, setup, who, phone, stamp, gen, demo, profiles, defects
     engine.py           runs every check on one log
     inputs.py           every input format behind open_log()
     report.py           text / JSON / who-was-driving rendering

@@ -72,14 +72,22 @@ def _topic(t: str) -> str:
     return t if t.startswith("/") else "/" + t
 
 
+def _once(pairs) -> dict:
+    """a key that stands twice: only the last would count, and nobody would see that the first was lost"""
+    names = [k for k, _ in pairs]
+    if twice := next((k for k in names if names.count(k) > 1 and not k.startswith("_")), None):
+        raise ValueError(f"{twice!r} stands there twice, and only one can count")
+    return dict(pairs)
+
+
 def load_setup(path: str) -> Setup:
     raw = Path(path).read_bytes()
     if len(raw) > MOST:
         raise ValueError(f"{path} is too large for a setup file")
     try:
-        d = json.loads(raw.decode("utf-8-sig"))
+        d = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_once)
     except (ValueError, RecursionError) as e:
-        raise ValueError(f"the setup file {path} isn't valid JSON: {e}") from None
+        raise ValueError(f"the setup file {path} can't be used as JSON: {e}") from None
     if not isinstance(d, dict):
         raise ValueError(f"the setup file {path} should be one JSON object with the keys {', '.join(['robot', *TOPICS, 'batch'])}")
     odd = [k for k in d if k not in ("robot", *TOPICS, "batch") and not k.startswith("_")]
@@ -89,7 +97,7 @@ def load_setup(path: str) -> Setup:
     if not isinstance(s.robot, str):
         raise ValueError(f"in the setup file {path}, robot should be a name")
     for k in TOPICS:
-        v = d.get(k) or []
+        v = [] if d.get(k) in (None, "") else d[k]
         v = [v] if isinstance(v, str) else v
         if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
             raise ValueError(f"in the setup file {path}, {k} should be a list of topic names")
@@ -117,9 +125,11 @@ def starter(log) -> dict:
     for m in log.messages:
         kinds.setdefault(m.topic, (m.schema_name or "").rsplit("/", 1)[-1])
     here = [t for t, k in kinds.items() if t not in QUAILL_TOPICS and (k in COMMAND_TYPES or k.lower() == "joy")]
+    note = {} if here or candidates(log) else {"_no_commands_found": "No topic in this log has a command type that this program knows. If one of these steers the robot in a message type of your own, it belongs under own_commands: " + ", ".join(sorted(t for t in kinds if t not in QUAILL_TOPICS)[:40])}
     return {
         "robot": "",
         "_topics_in_this_log": {t: f"{kinds[t]}, {log.topic_counts[t]} messages" for t in sorted(here)},
+        **note,
         **({"_perhaps_commands_of_your_own": c} if (c := candidates(log)) else {}),
         "_what_to_do": "Fill in the lists below with topics from above. Leave a list empty if you don't know. A topic that both a person and software write belongs in neither list.",
         **{x: y for k, v in TOPICS.items() for x, y in ((f"_{k}", v), (k, []))},

@@ -6,6 +6,7 @@ import re
 from array import array
 from pathlib import Path
 
+from .older import digest as sha256_of
 from .hdf5 import FLAG, MOST_VALUES, NOT_POSITION, POSITION, RATE, _natural  # noqa: F401  the names mean the same in every format
 
 ANGLES = re.compile(r"(^|_)joint_angles?($|_)", re.I)  # joint positions too, by another name
@@ -41,13 +42,13 @@ def joined(tables: list[list[tuple]]) -> list[tuple]:
 
 def file_digest(f: Path) -> bytes:
     with f.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").digest()
+        return sha256_of(fh)
 
 
 def gather(files: list[Path], root: Path, episodes_of, digest=file_digest) -> dict:
     """episodes_of(file, note) yields (name in the file, actions, states, said, (command columns, position columns), rate, more).
     A file that can't be read is left out and named in "broken"; note(text) goes to "notes"."""
-    out: dict = {"actions": [], "states": [], "episodes": [], "said": [], "names": [], "broken": [], "notes": [], "columns": None, "fps": 0.0, "more": []}
+    out: dict = {"actions": [], "states": [], "episodes": [], "said": [], "names": [], "broken": [], "notes": [], "columns": None, "fps": 0.0, "more": [], "without": 0, "rates": []}
     sha, rates, kept = hashlib.sha256(), set(), 0
     for f in files:
         label = f.name if f == root else f.relative_to(root).as_posix()
@@ -67,6 +68,7 @@ def gather(files: list[Path], root: Path, episodes_of, digest=file_digest) -> di
             continue
         out["notes"] += [f"{label}: {n}" for n in notes]
         if not new:
+            out["without"] += 1
             continue
         kept += size
         sha.update(d)
@@ -80,6 +82,7 @@ def gather(files: list[Path], root: Path, episodes_of, digest=file_digest) -> di
             out["columns"] = out["columns"] or columns
             out["more"].append(more)
             rates.add(rate)
+            out["rates"].append(rate)
     out["fps"] = rates.pop() if len(rates) == 1 else 0.0
     out["sha256"] = sha.hexdigest()
     return out

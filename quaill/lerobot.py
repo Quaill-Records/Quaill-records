@@ -17,12 +17,13 @@ from .checks.armdim import gathers
 from .checks.armgrid import person_moved
 from .checks.delivery import altered, delivery, delivery_lines, figures
 from .checks.gaps import STUCK, missing_time
-from .checks.follow import follow, told
-from .checks.mixed import mixed
+from .checks.follow import follow, stands_still, told
+from .checks.mixed import mixed, other_unit
 from .checks.seams import planned
 from .findings import clean
 from .hdf5 import fits
 from .limits import here
+from .older import digest as sha256_of
 
 FLAGS = ("intervention", "is_intervention", "complementary_info.is_intervention")
 COLLECTOR = "collector_policy_id"  # who made the frame, in some datasets: "human" or a policy's name
@@ -62,7 +63,8 @@ def measured_not_sent(actions, states, episodes) -> bool:
 def copied_columns(actions, states, episodes) -> set[int]:
     """The command columns that only repeat a measured one, always the same number of frames apart: the legs of a robot whose arms are
     driven, say. Their steps are the robot's own sensors and say nothing about a person. Real commands came to 48% at most, copies to 100%."""
-    if not states or not states[0] or len(actions) < 60:
+    across = max(map(len, states), default=0)
+    if not across or len(actions) < 60:
         return set()
     out, wide = set(), len(actions[0])
     for j in range(wide):
@@ -70,7 +72,7 @@ def copied_columns(actions, states, episodes) -> set[int]:
         if len(moves) < 50:
             continue
         moves = moves[:: max(1, len(moves) // 300)]
-        for c in [j] if len(states[0]) == wide else range(len(states[0])):
+        for c in [j] if across == wide else range(across):
             if any(sum(len(states[i + k]) > c and states[i + k][c] == actions[i][j] for i in moves) > 0.9 * len(moves) for k in range(-3, 6)):
                 out.add(j)
                 break
@@ -178,7 +180,7 @@ def _from_files(path: str, reader) -> dict:
     widths = {len(a) for a in d["actions"]}
     if len(widths) > 1:
         return {"dataset": path, "error": f"its episodes have different numbers of command columns ({', '.join(map(str, sorted(widths)))}); check them separately"}
-    out = {"dataset": path, "sha256": d["sha256"], "frames": len(d["actions"]), "fps": d["fps"], "damaged_files": d["broken"], "own_label": any(x is not None for x in d["said"]), "names": d["names"], "columns": d["columns"], "notes": d.get("notes") or []}
+    out = {"dataset": path, "sha256": d["sha256"], "frames": len(d["actions"]), "fps": d["fps"], "damaged_files": d["broken"], "own_label": any(x is not None for x in d["said"]), "names": d["names"], "columns": d["columns"], "notes": d.get("notes") or [], "without": d.get("without", 0), "rates": d.get("rates") or []}
     r = _answer(out, d["actions"], d["states"], d["episodes"], d["said"], [False] * len(d["actions"]))
     if any(m.get("measured_only") for m in d.get("more") or []):  # it stores no commands, and doesn't claim to
         r["nothing_new"] = []
@@ -193,7 +195,7 @@ def check_dataset(path: str) -> dict:
     try:
         import pyarrow.parquet as pq
     except ImportError:
-        return {"dataset": path, "error": "reading LeRobot datasets needs pyarrow: pip install pyarrow"}
+        return {"dataset": path, "error": "reading LeRobot datasets needs pyarrow: pip install \"quaill-records[arms]\""}
     p = Path(path)
     try:
         info = json.loads((p / "meta" / "info.json").read_text(encoding="utf-8"))
@@ -241,7 +243,7 @@ def check_dataset(path: str) -> dict:
             broken.append(f"{f.relative_to(p).as_posix()}: {'more numbers than fit into memory' if isinstance(e, MemoryError) else type(e).__name__}")
             continue
         with f.open("rb") as fh:
-            sha.update(hashlib.file_digest(fh, "sha256").digest())
+            sha.update(sha256_of(fh))
         kind = next((k.decode() for k in (b"huggingface", b"pandas") if k in (about.metadata or {})), "")
         writers.setdefault(f"{about.created_by}{' with ' + kind if kind else ''}", []).append(f.relative_to(p).as_posix())
         columns = None if act == ["action"] else (act, pos)
@@ -258,8 +260,11 @@ def check_dataset(path: str) -> dict:
         return {"dataset": path, "error": "its files hold different numbers of command columns: " + ", ".join(map(str, sorted({len(a) for a in actions})))}
     if not actions:
         return {"dataset": path, "error": "no frame could be read" + (f" ({len(broken)} damaged file(s))" if broken else "")}
+    if 1 + sum(a != b for a, b in zip(episodes, episodes[1:])) > len(came):  # an episode's rows needn't lie together in the files, and every check goes from the first row of an episode to its last
+        order = sorted(range(len(episodes)), key=episodes.__getitem__)
+        actions, states, said, maker, episodes = ([x[i] for i in order] for x in (actions, states, said, maker, episodes))
     out = {"dataset": path, "sha256": sha.hexdigest(), "frames": len(actions), "fps": fps, "damaged_files": broken, "own_label": any(x is not None for x in said), "columns": columns}
-    out["delivery"] = delivery(path, info, dict(came), clock["timestamp"], clock["frame_index"], len(broken))
+    out["delivery"] = delivery(path, {**info, "fps": fps}, dict(came), clock["timestamp"], clock["frame_index"], len(broken))
     out["delivery"]["writers"] = writers
     if columns is None and not broken:
         out["delivery"]["altered"] = altered(figures(p), {"action": actions, "observation.state": states}, episodes)
@@ -268,14 +273,21 @@ def check_dataset(path: str) -> dict:
 
 def _finite(actions, states, episodes):
     """No check can count with a value that isn't a number. A command column without any is left out, a single bad command is replaced by the one
-    before it, and a bad position by none. Returns how many frames that were."""
+    before it, and a bad position by none. Returns the frames that were bad as well: also those of a column that was left out though it has
+    numbers elsewhere."""
     if all(all(map(math.isfinite, a)) for a in actions) and all(all(map(math.isfinite, s)) for s in states):
-        return actions, states, 0
+        return actions, states, set()
+    bad: set[int] = set()
     def whole(rows):
-        wide = min(map(len, rows), default=0)
-        keep = [j for j in range(wide) if sum(math.isfinite(r[j]) for r in rows) > 0.5 * len(rows)]
-        return [tuple(r[j] for j in keep) for r in rows]
-    actions, states, bad = whole(actions), whole(states), set()
+        full = [r for r in rows if r]  # an episode without positions doesn't take them from the others
+        wide = min(map(len, full), default=0)
+        good = [sum(math.isfinite(r[j]) for r in full) for j in range(wide)]
+        keep = [j for j in range(wide) if good[j] > 0.5 * len(full)]
+        lost = [j for j in range(wide) if 0 < good[j] <= 0.5 * len(full)]
+        if lost:
+            bad.update(i for i, r in enumerate(rows) if r and not all(math.isfinite(r[j]) for j in lost))
+        return [tuple(r[j] for j in keep) if r else () for r in rows]
+    actions, states = whole(actions), whole(states)
     first = next((a for a in actions if all(map(math.isfinite, a))), actions[0])
     for i, a in enumerate(actions):
         if not all(map(math.isfinite, a)):
@@ -285,22 +297,26 @@ def _finite(actions, states, episodes):
         if not all(map(math.isfinite, s)):
             bad.add(i)
             states[i] = ()
-    return actions, states, len(bad)
+    return actions, states, bad
 
 
 def _answer(out, actions, states, episodes, said, maker, joints=None) -> dict:
     fps = out["fps"]
-    wide = len(states[0]) if states else 0
-    actions, states, out["not_numbers"] = _finite(actions, states, episodes)
+    wide = max(map(len, states), default=0)
+    actions, states, bad = _finite(actions, states, episodes)
+    out["not_numbers"], out["holes"] = len(bad), dict(sorted(Counter(episodes[i] for i in bad).items()))  # frames, and frames of each episode
     if wide != max(map(len, states), default=0):
         joints = None  # a column was left out, so their numbers no longer fit
     out["episode_frames"] = dict(Counter(episodes))
     out["episode_count"] = len(out["episode_frames"])
     out["repeated"] = repeated(actions, episodes)
     out["marks"] = marks(actions, episodes)
+    out["places"] = dict(marks(states, episodes))  # the same commands with other positions are no copy of the recording
     out["idle"] = idle_share(actions, episodes)
-    out["mixed"] = mixed(states, episodes) if states and states[0] else None
+    out["mixed"] = mixed(states, episodes) if any(states) else None
+    out["unit"] = other_unit(states if any(states) else actions, episodes)
     out["follow"] = follow(actions, states, episodes)
+    out["still"] = stands_still(actions, states, episodes, fps)
     copied = copied_columns(actions, states, episodes)
     sent = [tuple(x for j, x in enumerate(a) if j not in copied) for a in actions] if copied else actions
     out["copied_columns"] = sorted(copied)
@@ -313,7 +329,8 @@ def _answer(out, actions, states, episodes, said, maker, joints=None) -> dict:
         return {**out, "can_tell": False, "measured": True, "episodes": []}
     hit = person_moved(sent)
     if hit is None:
-        out["gathers"] = gathers(sent, [tuple(x for j, x in enumerate(s) if j not in copied) for s in states] if copied else states) if wide == len(actions[0]) else None
+        read = [i for i, s in enumerate(states) if s]  # not every frame has a position
+        out["gathers"] = gathers([sent[i] for i in read], [tuple(x for j, x in enumerate(states[i]) if j not in copied) for i in read]) if wide == len(actions[0]) else None
         return {**out, "can_tell": False, "episodes": []}
     who, steps = hit
     rows = {}
@@ -407,6 +424,10 @@ def _missing_lines(d: dict) -> list[str]:
     for k, what in (("other", "ANOTHER ARM OR CALIBRATION"), ("none", "NOT READ FROM THE SAME SENSORS")):
         if x.get(k):
             there += ["", f"{what} in {len(x[k])} of {x['of']} episodes: " + ", ".join(map(str, x[k][:40])) + (" and more" if len(x[k]) > 40 else "") + (". Their joint readings come in steps of another size than everywhere else. A new calibration in between does that too." if k == "other" else ". Their joint readings come in no steps at all, and those of the others do. They may have been smoothed, computed or simulated.")]
+    if u := d.get("unit"):
+        there += ["", f"ANOTHER UNIT in {len(u)} of {d['episode_count']} episodes: " + ", ".join(map(str, list(u)[:40])) + (" and more" if len(u) > 40 else "") + ". " + next(iter(u.values()))[0].upper() + next(iter(u.values()))[1:] + "."]
+    if s := d.get("still"):
+        there += ["", f"THE ARM'S POSITION STANDS STILL WHILE ITS COMMANDS MOVE in {len(s)} of {d['episode_count']} episodes. An emergency stop, an arm that is switched off or a reading that broke off does that. " + "; ".join(f"episode {e}, {n} frames from frame {t}" for e, (t, n) in list(s.items())[:10]) + (f"; and {len(s) - 10} more" if len(s) > 10 else "")]
     if odd := told(d.get("follow")):
         there += ["", f"THE ARM DOESN'T FOLLOW ITS COMMANDS THE WAY IT DOES ELSEWHERE in {len(odd)} of {d['follow']['read']} episodes. Another scale, another zero or another delay between command and position does that, and so does an arm that is held back. Joints are counted from 0."]
         there += [f"  episode {e}: {'; '.join(x)}" for e, x in list(sorted(odd.items()))[:12]] + ([f"  and {len(odd) - 12} more"] if len(odd) > 12 else [])
@@ -423,7 +444,8 @@ def _double_lines(d: dict, m: dict) -> list[str]:
     if m["answer"] == "none found":
         return ["", f"NO SIGN OF MISSING READINGS in {m['visible']:,} frames where it could be seen. A loss of one frame in a hundred can go unnoticed."]
     eps = sorted(m["episodes"], key=lambda e: -len(m["episodes"][e]))
-    L = ["", f"READINGS ARE PROBABLY MISSING{'' if m['among'] == m['of'] else f' in {m["among"]} of the {m["of"]} episodes'}. In {m['double_steps']} places all joints moved about twice as far in one frame as in the frames around it. It could be seen in {m['visible']:,} frames; the rest of the time the arm moved too little or too unevenly."]
+    some = "" if m["among"] == m["of"] else f" in {m['among']} of the {m['of']} episodes"
+    L = ["", f"READINGS ARE PROBABLY MISSING{some}. In {m['double_steps']} places all joints moved about twice as far in one frame as in the frames around it. It could be seen in {m['visible']:,} frames; the rest of the time the arm moved too little or too unevenly."]
     if m["every"]:
         L.append(f"  {m['on_the_beat']} of the {m['double_steps']} keep a rhythm of {m['every']} frames. A robot that waits there for its model does that, when the wait isn't recorded.")
     L.append("  Either whole frames were lost, camera and all, and the recording is shorter than what happened. Or only the arm's readings skip, because it was read at another rate, and the camera went on. The arm can't show which: look whether the picture jumps there too. A time column that is only the frame number divided by the frame rate shows neither.")
@@ -459,7 +481,12 @@ def render_dataset(d: dict) -> str:
     if d["damaged_files"]:
         L += [f"{len(d['damaged_files'])} damaged file(s) left out: {', '.join(d['damaged_files'][:5])}", ""]
     if d.get("not_numbers"):
-        L += [f"{d['not_numbers']:,} frame(s) hold a value that isn't a number. The bad readings were left out.", ""]
+        H = sorted((d.get("holes") or {}).items(), key=lambda h: -h[1])
+        L += [f"{d['not_numbers']:,} frame(s) hold a value that isn't a number. The bad readings were left out." + (" Most in episodes " + ", ".join(f"{e} ({n:,})" for e, n in H[:12]) + (f" and {len(H) - 12} more" if len(H) > 12 else "") + "." if H else ""), ""]
+    if len(states := sorted({r for r in d.get("rates") or [] if r})) > 1:
+        L += [f"Its files state different frame rates ({', '.join(f'{r:g}' for r in states)}), so its length isn't given.", ""]
+    if d.get("without"):
+        L += [f"{d['without']:,} of its files, or groups in them, hold no episode with commands. They aren't in the numbers below.", ""]
     if d.get("copied_columns") and not d.get("measured"):
         n = len(d["copied_columns"])
         L += [f"{n} of the command columns only repeat{'s' if n == 1 else ''} what the robot measured about itself; {'it was' if n == 1 else 'they were'} left out. Counting from 0: {', '.join(map(str, d['copied_columns'][:40]))}.", ""]

@@ -7,6 +7,7 @@ Neither marker -> unexplained gap. The checker states the gap; it does not guess
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass, field
 
 from ..chain import ChainResult
@@ -40,6 +41,7 @@ class CompletenessResult:
     gaps: list[Gap] = field(default_factory=list)
     sessions: list[dict] = field(default_factory=list)
     ending: str = "unknown"
+    unsealed: list[tuple[int, int]] = field(default_factory=list)  # nothing sealed was recorded here, only messages that the running chain never saw
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -117,6 +119,21 @@ def check_completeness(log: LogFile, chain: ChainResult, gap_threshold_ns: int =
         else:
             untrusted = marker_near(END_MARKERS, a)
             F.append(Finding("GAP_UNEXPLAINED", "L2", "fail", f"no messages from {fmt_rel(a, start)} to {fmt_rel(b, start)} ({fmt_dur(b - a)}); no shutdown marker before it and no crash note after it" + (unchained_note if untrusted else "") + unbroken(a, b), a, b))
+
+    # A silence can be filled afterwards with copies of other messages. They have no link, although the chain was running.
+    if chain.unlinked_ids:
+        loose = sorted(T(m) for m in msgs if id(m) in chain.unlinked_ids)
+        by_session: dict[str, list[int]] = {}
+        for (sid, _), t in chain.matched_time.items():
+            by_session.setdefault(sid, []).append(t)
+        for ts in by_session.values():
+            ts.sort()
+            for a, b in zip(ts, ts[1:]):
+                n = bisect_left(loose, b) - bisect_right(loose, a) if b - a > gap_threshold_ns else 0
+                if n > 0:
+                    r.unsealed.append((a, b))
+        for a, b in sorted(r.unsealed)[:20]:
+            F.append(Finding("GAP_UNSEALED", "L2", "warn", f"from {fmt_rel(a, start)} to {fmt_rel(b, start)} ({fmt_dur(b - a)}) this log holds only messages that have no chain link, although the chain ran on these topics before and after. Either the recorder's chain stalled then, or nothing was recorded and these messages were added later", a, b))
 
     # How does the log end?
     end_marker = marker_near(END_MARKERS, end)

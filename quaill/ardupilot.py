@@ -19,11 +19,11 @@ from .checks.inner import held_together, reported as fits_inside
 from .checks.pasted import pasted, reported
 from .checks.twins import agree, reported as agreed
 from .findings import fmt_dur, fmt_rel
-from .flight import ARDUPILOT, ASKED, CLIMB, HOLE, PAUSE, REACHED, SIMULATED, STEP, WRONG, NotReadable, garbled, held_note, held_row, joined, listened, near_noise, one_log, pushed, pushed_head, pushed_row, radio_row, whose
+from .flight import ARDUPILOT, ASKED, BY_LINK, CLIMB, HOLE, MOST_CHANGES, PAUSE, REACHED, SIMULATED, STEP, WRONG, NotReadable, _both, garbled, held_note, held_row, joined, listened, near_noise, one_log, pushed, pushed_head, pushed_row, radio_row, too_restless, whose
 from .plain import merged, without
 
 CODES = {"a": "64s", "b": "b", "B": "B", "h": "h", "H": "H", "i": "i", "I": "I", "f": "f", "d": "d", "n": "4s", "N": "16s", "Z": "64s", "c": "h", "C": "H", "e": "i", "E": "I", "L": "i", "M": "B", "q": "q", "Q": "Q", "g": "e"}
-WANT = {"MODE": {"ModeNum"}, "ARM": {"ArmState"}, "EV": {"Id"}, "ERR": {"Subsys", "ECode"}, "MSG": {"Message"}, "PARM": {"Name", "Value"}, "RCIN": {"C1"}, "CTUN": set(), "GPS": {"Status", "GWk", "GMS"}, "DSF": {"Dp"}, "IMU": {"GyrX", "AccX"}, "IMU2": {"GyrX", "AccX"}, "IMU3": {"GyrX", "AccX"}, "PSCD": set(), "AUXF": {"pos", "source"}, "GUIP": set(), "STAT": {"isFlying", "Armed"}, "POS": set()}  # and the time, or it isn't used
+WANT = {"MODE": {"ModeNum"}, "ARM": {"ArmState"}, "EV": {"Id"}, "ERR": {"Subsys", "ECode"}, "MSG": {"Message"}, "PARM": {"Name", "Value"}, "RCIN": {"C1"}, "CTUN": set(), "GPS": {"Status", "GWk", "GMS"}, "DSF": {"Dp"}, "IMU": {"GyrX", "AccX"}, "IMU2": {"GyrX", "AccX"}, "IMU3": {"GyrX", "AccX"}, "PSCD": set(), "AUXF": {"pos", "source"}, "GUIP": set(), "RCI2": {"OMask"}, "STAT": {"isFlying", "Armed"}, "POS": set()}  # and the time, or it isn't used
 PERSON, AUTO, OUTSIDE = "person", "auto", "outside"
 # {vehicle: {number: (who flies in it, name)}}
 MODES = {
@@ -324,7 +324,7 @@ def _size(cuts) -> int:
 
 
 def _cut(cuts, inside) -> list[list[int]]:
-    return [[max(a, c), min(b, d)] for a, b in cuts for c, d in inside if max(a, c) < min(b, d)]
+    return _both(cuts, inside)
 
 
 def _utc(gps) -> int:
@@ -352,6 +352,8 @@ def check_ardupilot(path: str, data: bytes) -> dict:
         return {**out, "error": "the log doesn't say what kind of vehicle this is, so its modes can't be read" if rows else "nothing in it can be read"}
     if not changes or not u["seen"]:
         return {**out, "error": "the autopilot's mode is not in this log, so it can't show who was in control"}
+    if (n := sum(p["ModeNum"] != q["ModeNum"] for p, q in zip(changes, changes[1:]))) > MOST_CHANGES:
+        return {**out, "error": too_restless(n)}
     old = float((re.search(r"(\d+\.\d+)", version) or ["", "4.0"])[1]) < 4.0
     start, end = u["seen"][0], u["seen"][-1]
     base = start * 1000
@@ -426,6 +428,10 @@ def check_ardupilot(path: str, data: bytes) -> dict:
     when = lambda cuts: " ".join(f"{fmt_rel(a * 1000, base)} to {fmt_rel(b * 1000, base)}." for a, b in cuts[:6]) + (f" And {len(cuts) - 6} more." if len(cuts) > 6 else "")
     at = lambda t: fmt_rel(max(t, start) * 1000, base)
     of = f"of the {fmt_dur(flown)} {on_words}"
+    first_four = sum(1 << int(param.get(f"RCMAP_{w}", n)) - 1 for w, n in (("ROLL", 1), ("PITCH", 2), ("THROTTLE", 3), ("YAW", 4)) if 1 <= param.get(f"RCMAP_{w}", n) <= 16)
+    masks = [(x["TimeUS"], x["OMask"]) for x in rows.get("RCI2", []) if flying(x["TimeUS"])]
+    linked = [t for t, m in masks if m]  # some channel then came over the data link, in place of the radio
+    by_link = sum(bool(m & first_four) for _, m in masks) * 2 > len(masks)
     if not flown:
         head, sub = "The motors were never switched on in this log", "So nobody was in control of anything."
     elif U >= max(P, A, O):
@@ -433,7 +439,7 @@ def check_ardupilot(path: str, data: bytes) -> dict:
     elif O >= max(P, A):
         head, sub = f"Another computer was in control for {fmt_dur(O)} {of}", "The autopilot took its commands from outside. This log can't say whether a person was behind that computer."
     elif P >= A:
-        head, sub = f"A person was in control for {fmt_dur(P)} {of}", "That is the time in modes that a person flies or drives in, hands on the stick or not."
+        head, sub = f"A person was in control for {fmt_dur(P)} {of}", "That is the time in modes that a person flies or drives in, hands on the stick or not." + (BY_LINK if by_link else "")
     else:
         head, sub = f"The autopilot was in control for {fmt_dur(A)} {of}", f"A person was for {fmt_dur(P)}." if P else "No person took over."
     ups = [x["Id"] for x in rows.get("EV", []) if x["Id"] in (18, 28)]
@@ -473,7 +479,8 @@ def check_ardupilot(path: str, data: bytes) -> dict:
         head, sub = "This log doesn't say whether the motors were ever on", f"So the whole log is counted. {head}. {sub}"
     table = []
     if turns:
-        by = lambda t, r: "the pilot's radio" if r in PILOT else "the ground station or an app" if r in STATION else flipped(t) if r == SWITCH else f"the autopilot, because {ITSELF[r]}" if r in ITSELF else OTHERS[r] if r in OTHERS else "a step of the flight itself" if r <= NEWEST else f"something that this version doesn't know (reason {r})"
+        over = lambda t: (i := bisect.bisect_left(linked, t - 1_000_000)) < len(linked) and linked[i] <= t + 1_000_000  # noqa: E731
+        by = lambda t, r: ("a stick or switch, or a program, over the data link, or the pilot's radio" if over(t) else "the pilot's radio") if r in PILOT else "the ground station or an app" if r in STATION else flipped(t) if r == SWITCH else f"the autopilot, because {ITSELF[r]}" if r in ITSELF else OTHERS[r] if r in OTHERS else "a step of the flight itself" if r <= NEWEST else f"something that this version doesn't know (reason {r})"
         table.append(("Who changed the mode?", "The autopilot, too" if itself else "Reported by the autopilot", " ".join(f"{at(t)}: {title(w)} to {title(n)}, by {by(t, r)}." if r else f"{at(t)}: {title(w)} to {title(n)}, who asked isn't recorded." for t, w, n, r in turns[:8]) + (f" And {len(turns) - 8} more." if len(turns) > 8 else "")))
     odd = [x for x in turns if (x[3] in PILOT or x[3] == SWITCH and "radio" in flipped(x[0])) and any(abs(x[0] - t) < 500_000 for t in noise)]
     if odd:
@@ -522,6 +529,8 @@ def check_ardupilot(path: str, data: bytes) -> dict:
     if beside:
         table.insert(bool(shoved), held_row(beside, at, steers))
         sub = f"{sub} {held_note(beside)}"
+    if linked:
+        table.append(("Where did the stick's signal come from?", "A data link" if by_link else "A radio control and a data link", f"From {at(linked[0])} on, at least one channel of the radio was replaced over the data link (OMask). It can be a joystick or a touch screen, or a program that sends stick positions. The log can't tell which."))
     if noise:
         table.append(radio_row(noise, at))
     if belied:
@@ -541,7 +550,8 @@ def check_ardupilot(path: str, data: bytes) -> dict:
         counted_out(table, sum(n for *_, n in count["less"]))
     if count and (count["less"] or count["more"]) and not cuts:
         first = min(count["less"] + count["more"])
-        head, sub = "This log was changed, or a part of it was lost" if count["less"] else "Something was added to this log", f"The recorder's own count of its bytes doesn't fit {'' if len(count['less'] + count['more']) == 1 else f'in {len(count['less'] + count['more'])} places, first '}between {at(first[0])} and {at(first[1])}. {head}. {sub}"
+        places = len(count["less"] + count["more"])
+        head, sub = "This log was changed, or a part of it was lost" if count["less"] else "Something was added to this log", f"The recorder's own count of its bytes doesn't fit {'' if places == 1 else f'in {places} places, first '}between {at(first[0])} and {at(first[1])}. {head}. {sub}"
     motion = [r for r in rows.get("IMU", []) if not r.get("I")]
     inner = held_together(streams, True, [(r["TimeUS"], math.hypot(*a)) for r in motion if None not in (a := [r.get(k) for k in ("AccX", "AccY", "AccZ")])])
     head, sub = fits_inside(inner, table, at, head, sub)

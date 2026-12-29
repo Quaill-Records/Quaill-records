@@ -13,9 +13,13 @@ from .checks.format import check_format
 from .checks.motion import MotionResult, check_motion
 from .checks.owncmd import read_as_commands
 from .checks.sources import SourcesResult, check_sources
+from .checks.trace import command_vector, may_be_command
 from .checks.profile import ProfileResult, apply_mapping, check_profile, load_mapping, load_profile
 from .findings import NS, Finding, fmt_rel
 from .mcapio import CHAIN_TOPIC, LogFile, UnreadableLog, read_log
+
+
+BESIDE = ("CLAIMS_UNREADABLE", "TSA_CERT_UNREADABLE", "WITNESS_UNREADABLE")  # a file given along with the log that can't be used: the check fails, but the log's format is not to blame
 
 
 @dataclass
@@ -58,7 +62,7 @@ class Report:
         g = {}
         if self.error:
             return {"L0 format": "UNREADABLE"}
-        g["L0 format"] = "FAIL" if any(f.severity == "fail" for f in self.format_findings) else "PASS"
+        g["L0 format"] = "FAIL" if any(f.severity == "fail" and f.code not in BESIDE for f in self.format_findings) else "PASS"
         c = self.chain
         if c is None or not c.present:
             g["L1 integrity"] = "NOT ASSESSABLE"
@@ -74,7 +78,7 @@ class Report:
         else:
             g["L2 control"] = "FAIL" if any(f.severity == "fail" for f in ct.findings) else "PARTIAL" if ct.from_claims or ct.doubts or not (c and c.present) else "PASS"
         cp = self.completeness
-        g["L2 completeness"] = "FAIL" if cp and any(f.severity == "fail" for f in cp.findings) else "PARTIAL" if cp and any(not x.explained for x in cp.gaps) else "PASS"
+        g["L2 completeness"] = "FAIL" if cp and any(f.severity == "fail" for f in cp.findings) else "PARTIAL" if cp and (cp.unsealed or any(not x.explained for x in cp.gaps)) else "PASS"
         pr = self.profile_result
         if pr is None:
             g["profile"] = "NOT RUN"
@@ -87,6 +91,17 @@ class Report:
         if self.error:
             return 2
         return 1 if self.count("fail") else 0
+
+
+def unread(log: LogFile, topic: str, stick: bool) -> str:
+    """the type of this topic's messages if none of them is a drive command (or, with stick, a joystick), else nothing"""
+    kinds = {(m.schema_name or "of no named type").rsplit("/", 1)[-1] for m in log.messages if m.topic == topic}
+    if stick and any(k.lower() == "joy" for k in kinds):
+        return ""
+    for m in log.messages:
+        if m.topic == topic and m.data is not None and may_be_command(m.encoding, m.schema_name, m.data) and len(command_vector(m.body()) or ()) == 6:
+            return ""
+    return ", ".join(sorted(kinds))
 
 
 def left_out(ct, alone, start: int) -> str:
@@ -140,7 +155,7 @@ def run(path: str, profile_name: str | None = "quaill-control", witness_path: st
             tsa_cert = load_tsa_cert(tsa_cert_path)
             rep.tsa_cert_path = tsa_cert_path
         except Exception as e:
-            rep.format_findings.append(Finding("TSA_CERT_UNREADABLE", "L1", "fail", f"TSA certificate {tsa_cert_path} could not be read: {e}; receipts were not checked against it (a typo here must not end in \"meets checks\")"))
+            rep.format_findings.append(Finding("TSA_CERT_UNREADABLE", "L1", "fail", f"TSA certificate {tsa_cert_path} could not be read: {e}; receipts were not checked against it"))
     if profile_name and profile_name.lower() != "none":
         rep.profile = load_profile(profile_name)
         if mapping_path:  # the fleet's own topic and field names for this profile (profiles/MAPPING.md)
@@ -160,6 +175,9 @@ def run(path: str, profile_name: str | None = "quaill-control", witness_path: st
                 rep.format_findings.append(Finding("SETUP_NOT_IN_LOG", "L0", "warn", f"the setup file names {', '.join(gone[:6])}{f' and {len(gone) - 6} more' if len(gone) > 6 else ''}, and this log has no such topic: a typo, a robot that was changed since, or a recording that left it out"))
         if commands:
             read_as_commands(rep.log, commands)
+        for t, what, stick in ([(t, "reaches the motors", False) for t in setup.motors] + [(t, "is steered with only by a person", True) for t in setup.person]) if setup else ():
+            if t in rep.log.topic_counts and t not in setup.own_commands and (kind := unread(rep.log, t, stick)):
+                rep.format_findings.append(Finding("SETUP_NOT_USED", "L0", "warn", f"the setup file says that {t} {what}, but its messages ({kind}) aren't drive commands of a kind that this tool reads, so that answer changed nothing. If they do steer the robot, name the topic under own_commands as well"))
         for t in setup.own_commands if setup else ():  # it is used for every log of this robot: one topic that can't be read this time must not cost the whole answer
             if t in rep.log.topic_counts and t not in rep.log.own_commands:
                 before = rep.log.own_commands
@@ -222,7 +240,7 @@ def run(path: str, profile_name: str | None = "quaill-control", witness_path: st
         if text := left_out(rep.control, rep.alone, log.start or 0):
             rep.format_findings.append(Finding("SETUP_LEFT_OUT", "L2", "fail" if rep.control.present else "warn", text))
     signed = rep.chain.signed_time
-    rep.sources = check_sources(log, lambda m: signed.get(id(m), m.log_time))
+    rep.sources = check_sources(log, lambda m: signed.get(id(m), m.log_time), rep.chain.unlinked_ids)
     rep.motion = check_motion(log, rep.chain)
     rep.completeness = check_completeness(log, rep.chain, int(gap_seconds * NS))
     if rep.profile is not None:

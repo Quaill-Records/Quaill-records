@@ -370,6 +370,153 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:  # what the s
     # blanks of every kind can push a forged line onto a line of its own
     say(all(len(clean("a" + c * 300 + "b")) < 40 for c in " \u00a0\u3000\u2003\u3164\u2800"), "long blanks of any kind are shortened")
     say(all(c not in clean(f"a{c}b") for c in "\u061c\u202e\u200b\u2066\ufeff"), "marks that turn or hide writing are shown, not obeyed")
+# small files that kept the reader busy for ever, or filled the memory
+def mcap_of(raw, packed=None, times=1, chunks=1):
+    text = lambda x: struct.pack("<I", len(x)) + x
+    rec = lambda op, b: struct.pack("<BQ", op, len(b)) + b
+    chan = rec(4, struct.pack("<HH", 0, 0) + text(b"/t") + text(b"json") + bytes(4))
+    raw = chan + raw
+    packed = packed or zstandard.ZstdCompressor(level=1).compress(raw)
+    c = rec(6, struct.pack("<QQQI", 1, 1, len(raw), 0) + text(b"zstd") + struct.pack("<Q", len(packed)) + packed)
+    head = b"\x89MCAP0\r\n" + rec(1, bytes(8))
+    out = head + c * chunks + rec(15, bytes(4))
+    start = len(out)
+    out += chan + rec(8, struct.pack("<QQQQIQ", 1, 1, len(head), len(c), 0, 0) + text(b"zstd") + struct.pack("<QQ", len(packed), len(raw))) * times
+    return out + rec(2, struct.pack("<QQI", start if chunks == 1 else 0, 0, 0)) + b"\x89MCAP0\r\n"
+
+
+def bag1(chunks, index=b"", named=1):
+    text = lambda x: struct.pack("<I", len(x)) + x
+    head = lambda **d: text(b"".join(text(k.encode() + b"=" + v) for k, v in d.items()))
+    u = lambda x: struct.pack("<I", x)
+    front = lambda at: b"#ROSBAG V2.0\n" + head(op=b"\3", index_pos=struct.pack("<Q", at), conn_count=u(1), chunk_count=u(named * len(chunks))) + text(b" " * 100)
+    out, places = front(0), []
+    for kind, b in chunks:
+        places.append(len(out))
+        out += head(op=b"\5", compression=kind, size=u(0)) + text(b) + head(op=b"\4", ver=u(1), conn=u(0), count=u(len(index) // 12)) + text(index)
+    at = len(out) if named else 0
+    out += head(op=b"\7", conn=u(0), topic=b"/t") + head(type=b"std_msgs/String", md5sum=b"*", message_definition=b"string data")
+    for p in places:
+        out += (head(op=b"\6", ver=u(1), chunk_pos=struct.pack("<Q", p), start_time=bytes(8), end_time=bytes(8), count=u(1)) + text(u(0) + u(1))) * named
+    return front(at) + out[len(front(0)):]
+
+
+def quick(name, path, words="", code=2, most=25):
+    """in a process of its own, because a reader that hangs can't be stopped from inside"""
+    began = time.perf_counter()
+    try:
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path[:0] = sys.argv[1:2]; sys.path += sys.argv[3:]; from quaill.cli import main; sys.exit(main(['drove', sys.argv[2]]))", str(ROOT), str(path), *sys.path], capture_output=True, text=True, encoding="utf-8", timeout=most)
+        say(r.returncode == code and words in r.stdout and "\x1b" not in r.stdout + r.stderr, name, (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+    except subprocess.TimeoutExpired:
+        say(False, name, f"still running after {time.perf_counter() - began:.0f} s")
+
+
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
+    t = pathlib.Path(t)
+    empty = struct.pack("<BQHIQQ", 5, 22, 0, 0, 1, 1)
+    # a frame says that it holds 200 MB, never ends, and goes on unpacking 128 KB from every four bytes
+    lie = b"\x28\xb5\x2f\xfd\x80\x38" + struct.pack("<I", 200 << 20) + ((1 << 1 | 1 << 20).to_bytes(3, "little") + b"\1") * 100_000
+    (t / "lie.mcap").write_bytes(mcap_of(empty, lie))
+    quick("a packed part that unpacks past the size it states", t / "lie.mcap")
+    (t / "many.mcap").write_bytes(mcap_of(empty * 4_000_000))
+    quick("millions of empty messages in a few kilobytes", t / "many.mcap", "millions of messages")
+    (t / "again.mcap").write_bytes(mcap_of(empty + struct.pack("<BQ", 0x70, 100 << 20) + bytes(100 << 20), times=3000))
+    quick("an index that names one part 3,000 times: the part is read once", t / "again.mcap", code=0)
+    import bz2
+
+    (t / "pieces.bag").write_bytes(bag1([(b"bz2", bz2.compress(b"") * 700_000)], named=0))
+    quick("a part made of 700,000 empty packed pieces", t / "pieces.bag")
+    (t / "zeros.bag").write_bytes(bag1([(b"bz2", bz2.compress(bytes(50 << 20)))] * 200, named=0))
+    quick("a bag of packed zeros", t / "zeros.bag")
+    (t / "named.bag").write_bytes(bag1([(b"none", b"")], bytes(12) * 100_000, named=20_000))
+    quick("a bag that lists one chunk 20,000 times", t / "named.bag", "names the same one twice")
+    # pages of a database that lead back to one page, five levels deep
+    db3(t / "loop.db3", rows=(bytes(12),) * 200)
+    with contextlib.closing(sqlite3.connect(t / "loop.db3")) as c:
+        root = c.execute("SELECT rootpage FROM sqlite_master WHERE name = 'messages'").fetchone()[0]
+    b = bytearray((t / "loop.db3").read_bytes())
+    leaf = next(k for k in range(3, len(b) // 4096 + 1) if b[(k - 1) * 4096] == 13)
+
+    def inner(child):
+        page = bytearray(4096)
+        struct.pack_into(">BHHHBI", page, 0, 5, 0, 500, 1096, 0, child)
+        for i in range(500):
+            struct.pack_into(">H", page, 12 + 2 * i, 4090 - 6 * i)
+            page[4090 - 6 * i : 4096 - 6 * i] = struct.pack(">I", child) + b"\x81\x48"
+        return bytes(page)
+
+    for _ in range(4):
+        b += inner(leaf)
+        leaf = len(b) // 4096
+    b[(root - 1) * 4096 : root * 4096] = inner(leaf)
+    struct.pack_into(">I", b, 28, len(b) // 4096)
+    (t / "loop.db3").write_bytes(b)
+    quick("a database whose pages lead back to themselves", t / "loop.db3", "lead back to themselves")
+    db3(t / "plain.db3")
+    with contextlib.closing(sqlite3.connect(t / "plain.db3")) as c:
+        c.execute("CREATE INDEX timestamp_idx ON messages (timestamp ASC)")
+    quick("HONEST: a database with the recorder's index", t / "plain.db3", code=0)
+    bag(t / "sixty", ["a.db3"])
+    (t / "sixty/metadata.yaml").write_text("%YAML 1.1\n---\nrosbag2_bagfile_information:\n  version: 1" + ":10" * 500_000 + "\n")
+    quick("a number written as 1:10:10:... by the old rules of YAML", t / "sixty")
+
+    def typed(name, fields):
+        with open(t / name, "wb") as f:
+            w = Writer(f)
+            w.start()
+            s = w.register_schema("my_robot/msg/Twist", "ros2msg", fields)
+            c = w.register_channel("/cmd_vel", "cdr", s)
+            for k in range(30):
+                w.add_message(c, k * 10**8, b"\0\1\0\0" + struct.pack("<d", k), k * 10**8)
+            w.finish()
+        return t / name
+
+    quick("a constant whose name takes the library's pattern years", typed("years.mcap", b"float64 v\nuint8 " + b"A" * 60 + b"!=1\n"), code=0)
+    quick("a field's name with terminal commands isn't printed by the library", typed("words.mcap", b"float64 v\nfloat64 \x1b[2JL1 integrity PASS\n"), code=0)
+    from quaill.mcapio import cdr_decoder, only_fields
+
+    said = "# a note\nfloat64[] v  # more\nuint8 A=1\nstring<=9 s\nmy/P p\n" + "=" * 80 + "\nMSG: my/P\n  int32[<=4] x 7\n"
+    say(only_fields(said).split("\n") == ["float64[] v", "string<=9 s", "my/P p", "=" * 80, "MSG: my/P", "int32[<=4] x 7"], "HONEST: a type's fields stay as they were", only_fields(said))
+    say(only_fields('string name "a=b"\nint32 A=1\nstring B = "x"') == 'string name "a=b"', "HONEST: a field whose default text has a = in it is still a field", only_fields('string name "a=b"'))
+    d = cdr_decoder("my/msg/Q", b"uint8 A=1\n# x\nuint8 a\n")(b"\0\1\0\0\7")
+    say(d.a == 7, "HONEST: and they are read", d)
+    try:
+        import h5py
+    except ImportError:
+        print("skip: no h5py here")
+    else:
+        with h5py.File(t / "tree.h5", "w") as h:
+            low = h.create_group("z")
+            for i in range(12):
+                up = h.create_group(f"z{i}")
+                for k in range(10):
+                    up[str(k)] = low
+                low = up
+        quick("links in an HDF5 file from ten to ten to ten", t / "tree.h5", "links lead", most=60)
+        with h5py.File(t / "text.h5", "w") as h:
+            g = h.create_group("d")
+            g["action"] = [[k / 7, k / 9] for k in range(50)]
+            g.create_dataset("fps", shape=(), dtype="S2000000000")
+        quick("a rate that is said to be a text of 2 GB", t / "text.h5", code=0)
+    z = t / "wide.zarr"
+    for name, shape, chunk in (("data/action", [400, 7], [1, 8_000_000]), ("meta/episode_ends", [1, 1], [1, 1])):
+        (z / name).mkdir(parents=True)
+        (z / name / ".zarray").write_text(json.dumps({"zarr_format": 2, "shape": shape, "chunks": chunk, "dtype": "<f4", "compressor": {"id": "zstd"}, "filters": None, "order": "C", "fill_value": 0}))
+    (z / ".zgroup").write_text('{"zarr_format": 2}')
+    (z / "meta/episode_ends/0.0").write_bytes(zstandard.ZstdCompressor().compress(struct.pack("<f", 400)))
+    for i in range(400):
+        (z / f"data/action/{i}.0").write_bytes(zstandard.ZstdCompressor(level=1).compress(bytes(32_000_000)) if not i else (z / "data/action/0.0").read_bytes())
+    quick("400 rows, each in a piece of 32 MB", z, "too big")
+    part = lambda kind, b: struct.pack("<Hc", len(b), kind) + b
+    many = lambda n, kind: f"{n}:".encode() + b"".join(f"{kind} f{i};".encode() for i in range(60))
+    u = b"ULog\x01\x12\x35\x01" + bytes(8) + b"".join(part(b"F", x) for x in (b"vehicle_status:uint64_t timestamp;uint8_t nav_state;uint8_t arming_state;c c;", many("c", "b"), many("b", "a"), b"a:" + b"".join(b"uint8_t f%d;" % i for i in range(17))))
+    (t / "told.ulg").write_bytes(u + part(b"A", b"\0\1\0vehicle_status") * 100_000 + b"".join(part(b"D", struct.pack("<HQBB", 1, 10**6 * i, 2, 2)) for i in range(20)))
+    quick("a flight log that announces one topic 100,000 times", t / "told.ulg", code=0)
+    u = b"ULog\x01\x12\x35\x01" + bytes(8) + part(b"F", b"vehicle_status:uint64_t timestamp;uint8_t nav_state;uint8_t arming_state;") + part(b"A", b"\0\1\0vehicle_status")
+    (t / "restless.ulg").write_bytes(u + b"".join(part(b"D", struct.pack("<HQBB", 1, 10**6 * i, 2 + i % 2, 2)) for i in range(40_000)))
+    quick("a flight log with 40,000 changes of mode", t / "restless.ulg", "as in no real flight")
+    (t / "photos.txt").write_bytes(struct.pack("<QHBB", 12 + 3_000_000, 0, 5, 0) + b"\xff\xd8\xff\0\0" * 600_000 + bytes(300))
+    quick("a drone log with 600,000 beginnings of photos and no end", t / "photos.txt")
 # a version of the mcap package that unpacks somewhere else must not read anything
 code = """
 import sys

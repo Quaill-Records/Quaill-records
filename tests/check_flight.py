@@ -72,6 +72,11 @@ def write(name, modes, sticks=(), old=False, flags=True, armed=2, skip=(), sourc
 
 d = check_flight(write("mission", [(0, 10, 2), (10, 60, 3)], [(1, 9)], clock=1_790_000_000_000_000))
 check("the autopilot flew most", d["plain"]["head"].startswith("The autopilot was in control for 49.") and "a person 17%, the autopilot 83%" in d["plain"]["split"], d["plain"]["head"] + d["plain"]["split"])
+d = check_flight(write("by_link", [(0, 60, 2)], [(1, 9)], source=2))
+check("sticks over a data link: the first lines say that a program may have sent them", "A person was in control" in d["plain"]["head"] and "or from a program" in d["plain"]["sub"], d["plain"]["sub"])
+d = check_flight(write("by_radio", [(0, 60, 2)], [(1, 9)]))
+check("HONEST: sticks from a radio: nothing of that kind", "program" not in d["plain"]["sub"], d["plain"]["sub"])
+d = check_flight(write("mission", [(0, 10, 2), (10, 60, 3)], [(1, 9)], clock=1_790_000_000_000_000))
 check("the real date comes from the satellites", abs(d["plain"]["start"] / 1e9 - 1_790_000_000) < 10, d["plain"]["start"])
 check("no stick during the mission", ("Did somebody move the stick while the autopilot flew?", "None found", "") in d["plain"]["rows"], d["plain"]["rows"])
 d = check_flight(write("nudge", [(0, 10, 2), (10, 60, 3)], [(20, 25)]))

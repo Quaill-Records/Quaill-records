@@ -82,6 +82,14 @@ with tempfile.TemporaryDirectory() as t:
     (d / "4.h5").write_bytes((d / "3.h5").read_bytes()[:3000])
     x = check_dataset(str(d))
     check("a cut-off file is said, the others are answered", x["episode_count"] == 4 and len(x["damaged_files"]) == 1 and "damaged" in render_dataset(x), x["damaged_files"])
+    with h5py.File(d / "3.h5", "a") as h:
+        h["info/frequency"][()] = 50
+    x = check_dataset(str(d))
+    check("files that state different rates: said, and not called unstated", x["fps"] == 0 and x["rates"] == [25, 25, 25, 50] and "different frame rates (25, 50)" in render_dataset(x), x.get("rates"))
+    with h5py.File(d / "4.h5", "w") as h:
+        h["note"] = [1.0]
+    x = check_dataset(str(d))
+    check("a file without an episode is counted and said", x["episode_count"] == 4 and x["without"] == 1 and "hold no episode" in render_dataset(x), x.get("without"))
     with h5py.File(d / "5.h5", "w") as h:
         h["action"], h["qpos"] = [[1.0, 2.0]] * 50, [[1.0, 2.0]] * 50
     check("another robot in the same folder: an error that says so", "different numbers" in check_dataset(str(d)).get("error", ""))

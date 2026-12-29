@@ -12,7 +12,7 @@ from quaill.said import flight_fits  # noqa: E402
 
 bad = 0
 KINDS = {"MSG": (1, "QZ", "TimeUS,Message"), "MODE": (2, "QMBB", "TimeUS,Mode,ModeNum,Rsn"), "ARM": (3, "QBIBB", "TimeUS,ArmState,ArmChecks,Forced,Method"), "RCIN": (4, "Q" + "H" * 14, "TimeUS," + ",".join(f"C{i}" for i in range(1, 15))),
-         "CTUN": (5, "Qhh", "TimeUS,DCRt,CRt"), "ERR": (6, "QBB", "TimeUS,Subsys,ECode"), "PARM": (7, "QNff", "TimeUS,Name,Value,Default"), "GPS": (8, "QBBIH", "TimeUS,I,Status,GMS,GWk"), "DSF": (9, "QI", "TimeUS,Dp"), "PSCD": (11, "Qf", "TimeUS,DPD"), "EV": (12, "QB", "TimeUS,Id"), "AUXF": (13, "QHBBB", "TimeUS,function,pos,source,result"), "GUIP": (14, "QB", "TimeUS,Type"), "STAT": (15, "QBfBBB", "TimeUS,isFlying,isFlyProb,Armed,Safety,Crash"), "POS": (16, "Qf", "TimeUS,RelHomeAlt"), "ODD": (10, "Q?", "TimeUS,X")}
+         "CTUN": (5, "Qhh", "TimeUS,DCRt,CRt"), "ERR": (6, "QBB", "TimeUS,Subsys,ECode"), "PARM": (7, "QNff", "TimeUS,Name,Value,Default"), "GPS": (8, "QBBIH", "TimeUS,I,Status,GMS,GWk"), "DSF": (9, "QI", "TimeUS,Dp"), "PSCD": (11, "Qf", "TimeUS,DPD"), "EV": (12, "QB", "TimeUS,Id"), "AUXF": (13, "QHBBB", "TimeUS,function,pos,source,result"), "GUIP": (14, "QB", "TimeUS,Type"), "STAT": (15, "QBfBBB", "TimeUS,isFlying,isFlyProb,Armed,Safety,Crash"), "POS": (16, "Qf", "TimeUS,RelHomeAlt"), "RCI2": (17, "QHHHB", "TimeUS,C15,C16,OMask,Flags"), "ODD": (10, "Q?", "TimeUS,X")}
 
 
 def check(name, ok, saw=""):
@@ -25,7 +25,7 @@ def fmt(t, size, name, form, cols):
     return b"\xa3\x95\x80" + struct.pack("<BB4s16s64s", t, size, name.encode(), form.encode(), cols.encode())
 
 
-def flight(modes, seconds=60, armed=(2, 58), sticks=None, climb=None, errors=(), hole=None, vehicle="ArduCopter V4.6.3 (3fc7011a)", params=(), dropped=0, controller=None, switches=(), orders=None, says=(), state=None, high=60):
+def flight(modes, seconds=60, armed=(2, 58), sticks=None, climb=None, errors=(), hole=None, vehicle="ArduCopter V4.6.3 (3fc7011a)", params=(), dropped=0, controller=None, switches=(), orders=None, says=(), state=None, high=60, mask=None):
     """modes: [(second, number, reason)]; sticks and climb: second -> (roll, pitch, throttle, yaw) in us, and (asked, flown) in cm/s"""
     out = [fmt(128, 89, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns")]
     st = {}
@@ -39,6 +39,7 @@ def flight(modes, seconds=60, armed=(2, 58), sticks=None, climb=None, errors=(),
     rows += [(armed[0], "ARM", 1, 0, 0, 0), (armed[1], "ARM", 0, 0, 0, 0)][: 2 if armed[1] else 1] if armed else []
     rows += [(t, "ERR", s, c) for t, s, c in errors] + [(1.0, "DSF", dropped)] + [(t, "AUXF", 16, pos, whose, 1) for t, pos, whose in switches]
     rows += [(t, "MSG", x.encode()) for t, x in says] + [(i / 10 + 0.02, "GUIP", 0) for i in range(seconds * 10) if orders and orders[0] <= i / 10 < orders[1]] + [(i / 10 + 0.03, "STAT", state(i / 10), 1.0, 1, 0, 0) for i in range(seconds * 10) if state] + [(i / 10 + 0.03, "POS", high) for i in range(seconds * 10) if state]
+    rows += [(i / 10 + 0.04, "RCI2", 0, 0, mask(i / 10), 0) for i in range(seconds * 10) if mask]
     if controller:  # seconds in which the height controller works; in the air from 5 to 55
         rows += [(5.0, "EV", 28), *([(55.0, "EV", 18)] if seconds > 55 else [])] + [(i / 10 + 0.01, "PSCD", 1.0) for i in range(seconds * 10) if any(a <= i / 10 < b for a, b in controller)]
     for i in range(seconds * 10):
@@ -69,6 +70,13 @@ with tempfile.TemporaryDirectory() as d:
     r = run(flight([(0, 0, 1), (10, 5, 2)]))
     row = r["plain"]["rows"][0]
     check("a change by the ground station isn't the autopilot's own", r["changed_by_itself"] == 0 and "ground station" in row[2] and "A person was in control" in r["plain"]["head"], row)
+    link = lambda r: next((x[1:] for x in r["plain"]["rows"] if x[0].startswith("Where did the stick")), None)
+    r = run(flight([(0, 0, 1), (10, 5, 1)], mask=lambda s: 15))
+    check("sticks replaced over the data link: not simply the pilot's radio", link(r) and link(r)[0] == "A data link" and "or from a program" in r["plain"]["sub"] and "over the data link" in r["plain"]["rows"][0][2], (r["plain"]["sub"], r["plain"]["rows"][0]))
+    r = run(flight([(0, 0, 1), (10, 5, 1), (40, 2, 1)], mask=lambda s: 1 << 6 if s > 30 else 0))
+    check("one switch replaced for a while: the sticks are still the radio's", link(r) and link(r)[0] == "A radio control and a data link" and "program" not in r["plain"]["sub"] and "Loiter, by the pilot's radio." in r["plain"]["rows"][0][2], (link(r), r["plain"]["rows"][0]))
+    r = run(flight([(0, 0, 1), (10, 5, 1)], mask=lambda s: 0))
+    check("HONEST: nothing replaced, nothing said", not link(r) and "data link" not in render_flight(r), link(r))
     r = run(flight([(0, 2, 1)], errors=[(20, 10, 5), (40, 6, 1)]))
     check("a mode asked for and refused, and a low battery reported", len(r["mode_refused"]) == 1 and "refused a mode once" in r["plain"]["head"] and "Loiter was asked for" in r["plain"]["sub"] and "battery low" in render_flight(r), r["plain"]["head"])
     r = run(flight([(0, 5, 1), (30, 3, 1), (38, 0, 1)], armed=(2, 41), errors=[(40.9, 12, 1)]))

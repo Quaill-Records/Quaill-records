@@ -44,9 +44,10 @@ def _read(m) -> tuple[float, dict[str, list[str]]] | None:
         return None
 
 
-def check_sources(log, time_of) -> SourcesResult:
+def check_sources(log, time_of, unlinked=frozenset()) -> SourcesResult:
+    """unlinked: id() of messages that a running chain never saw. Such a list may have been added later, so it says nothing"""
     r = SourcesResult()
-    said = sorted(((time_of(m), m) for m in log.messages if m.topic == SOURCES_TOPIC), key=lambda x: x[0])
+    said = sorted(((time_of(m), m) for m in log.messages if m.topic == SOURCES_TOPIC and id(m) not in unlinked), key=lambda x: x[0])
     if not said:
         return r
     r.present = True

@@ -29,14 +29,23 @@ def list_profiles() -> list[dict]:
     return out
 
 
+def _json(p: Path, what: str):
+    try:
+        return json.loads(p.read_text(encoding="utf-8-sig"))
+    except (ValueError, RecursionError) as e:
+        raise ValueError(f"the {what} {p} isn't valid JSON: {e}") from None
+
+
 def load_profile(name_or_path: str) -> dict:
     p = Path(name_or_path)
     if not p.is_file():
         p = PROFILE_DIR / f"{name_or_path}.json"
     if not p.is_file():
         raise FileNotFoundError(f"profile not found: {name_or_path} (have: {', '.join(x['name'] for x in list_profiles())})")
-    d = json.loads(p.read_text(encoding="utf-8"))
+    d = _json(p, "profile")
     validate_profile(d, str(p))
+    if not d.get("items") and not d.get("events"):  # nothing asked, nothing missing: that must not read as a pass
+        raise ValueError(f"profile {p}: it has no 'items' and no 'events', so there is nothing to check")
     d.setdefault("name", p.stem)
     return d
 
@@ -96,6 +105,12 @@ def apply_mapping(profile: dict, mapping: dict) -> dict:
     want = mapping.get("profile")
     if want and want != profile.get("name"):
         raise ValueError(f"mapping is for profile {want!r}, but the profile being checked is {profile.get('name')!r}")
+    for where, m, may in (("the mapping", mapping, ("profile", "items", "events")), ("the mapping's 'events'", mapping.get("events"), ("topic", "field", "values", "window_topics")), *((f"the mapping's item {k!r}", v, ("topic", "fields", "required")) for k, v in (mapping["items"].items() if isinstance(mapping.get("items"), dict) else ()))):
+        odd = [k for k in m if k not in may and not k.startswith("_")] if isinstance(m, dict) else []
+        if odd:  # a typo must not leave the profile as it was without a word
+            raise ValueError(f"{where} has a key that nothing reads: {odd[0]!r}. It may have {', '.join(may)}")
+    if not mapping.get("items") and not mapping.get("events"):
+        raise ValueError("the mapping has no 'items' and no 'events', so it maps nothing")
     out = json.loads(json.dumps(profile))  # deep copy
     items_map = mapping.get("items", {})
     if not isinstance(items_map, dict):
@@ -151,7 +166,7 @@ def load_mapping(path: str) -> dict:
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"mapping file not found: {path}")
-    return json.loads(p.read_text(encoding="utf-8"))
+    return _json(p, "mapping")
 
 
 def _get(d, path: str):

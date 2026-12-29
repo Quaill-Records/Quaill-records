@@ -24,6 +24,9 @@ from .trace import GRID_NS, LAG_NS, NS, Trace, series
 OTHERS = 0.9  # of the motors' moving commands in the stretch repeat other topics
 MINE = 0.1  # or this many repeat the stick's
 ALIKE = 0.7  # correlation from which two topics are the same drive, delayed and smoothed
+SURE_ALIKE = 0.9  # and in less than ENOUGH_NS: two drives of a few seconds agree by chance now and then
+ENOUGH_NS = 20 * NS
+CLOSER = 0.05  # another topic goes with the motors' better than the stick's by this much: then it was that one
 LAGS = range(0, 11)  # grid steps: up to a second
 FEWEST = 20  # grid steps
 STILL = 0.01  # m/s or rad/s: no shape to compare
@@ -60,6 +63,15 @@ def alike(src, out, cuts, both: bool = False) -> float:
     return best
 
 
+def goes_with(tr: Trace, topic: str, out, spans, both: bool = False) -> bool:
+    """may `out` be this topic's commands, delayed and smoothed? Not if they agree no better than two drives do by chance, and not if another topic explains it better"""
+    mine = tr.all.get(topic, [])
+    if alike(mine, out, spans, both) < (ALIKE if sum(b - a for a, b in spans) >= ENOUGH_NS else SURE_ALIKE):
+        return False
+    close = alike(mine, out, spans, True) + CLOSER
+    return not any(alike(v, out, spans, True) > close and alike(mine, v, spans, True) < SURE_ALIKE for t, v in tr.all.items() if t != topic and v is not out)
+
+
 def known(tr: Trace) -> bool:
     """is it known which topic is the motors'? Two that only happen to agree now and then don't show it"""
     return bool(tr.told) or bool(tr.sink) and 2 * len({t for h in tr.hits.values() for t, _ in h}) >= len(tr.moving)
@@ -77,7 +89,7 @@ def _instead(tr: Trace, topic: str, a: int, b: int) -> str | None:
             return None
         theirs = {t: {x for x, _ in _part(h, lo, hi)} for t, h in tr.hits.items() if t != topic}
         if not theirs or len(set().union(*theirs.values())) < OTHERS * len(moving):
-            return tr.sink if tr.told else None  # named by somebody: it is enough that the motors got something else
+            return tr.sink  # neither this topic's numbers nor all another's: smoothed on the way, and whose they were only the shape can show
         return max(sorted(theirs), key=lambda t: len(theirs[t]))
     busy = {}
     for t, v in tr.all.items():
@@ -100,9 +112,8 @@ def heeded(tr: Trace, topic: str, cuts, wheels=()) -> tuple[list, list]:
     loose = []
     for other, part in by.items():
         spans = [(c[0], c[1]) for c in part]
-        mine = tr.all.get(topic, [])
-        ways = [tr.all[other]] if known(tr) else [v for t, v in tr.all.items() if t != topic]
-        if any(alike(mine, out, spans, bool(tr.told)) >= ALIKE for out in (*ways, *wheels)):
+        ways = [tr.all[t] for t in {other, tr.sink}] if known(tr) else [v for t, v in tr.all.items() if t != topic]
+        if any(goes_with(tr, topic, out, spans, bool(tr.told)) for out in (*ways, *wheels)):
             kept += part
         else:
             loose += [(a, b, other) for a, b in spans]

@@ -32,7 +32,15 @@ for n, b, w in (("cut off", mp4([1] * 300)[:-50], "cut off"), ("no contents", mp
     check(f"{n}: said, no number", isinstance(says(b), str) and w in says(b), says(b))
 
 even = [i / 30 for i in range(300)]
-c = clocks({0: even}, 30); check("a time column computed from the frame number is recognized", c == {"back": [], "gaps": {}, "rate": {}, "made_up": True}, c)
+c = clocks({0: even}, 30); check("a time column computed from the frame number is recognized", c == {"back": [], "gaps": {}, "rate": {}, "made_up": True, "coarse": [], "agrees": 1}, c)
+for d in (100, 1000):
+    c = clocks({0: [round(i / 30 * d) / d for i in range(300)], 1: [int(i / 30 * d + 1e-6) / d for i in range(300)]}, 30); check(f"the same, rounded or cut to 1/{d} s: computed, and no other rate", c["made_up"] and not c["rate"] and not c["gaps"], c)
+tick = [(i * 5 + 2) // 3 / 50 for i in range(300)]; c = clocks({0: tick}, 30); check("HONEST: a clock that counts in steps of 20 ms runs at 30, not at 25", not c["rate"] and not c["gaps"], c)
+c = clocks({0: tick[:100] + [t + .3 for t in tick[100:]]}, 30); check("a gap in such a clock is still found", list(c["gaps"]) == [0] and not c["rate"], c)
+c = clocks({0: [int(i * 1000 / 30) for i in range(300)], 1: [int(i * 1e9 / 30) for i in range(300)]}, 30); check("HONEST: thousandths and billionths of a second aren't another rate", not c["rate"] and not c["gaps"] and c["agrees"] == 2, c)
+far = [struct.unpack("f", struct.pack("f", 1.7e9 + i / 30))[0] for i in range(300)]; c = clocks({0: far}, 30); check("HONEST: seconds since 1970 in 32 bits show nothing, and don't stand still", c["coarse"] == [0] and not c["back"] and not c["agrees"], c)
+since = time.time(); clocks({0: [i / 30 for i in range(100000)]}, 30); check("an episode of an hour takes a moment, not minutes", time.time() - since < 10, time.time() - since)
+c = clocks({0: [0.0] * 300}, 30); check("a time that is always 0 does stand still", c["back"] == [0], c)
 r = random.Random(1); real = [i / 30 + r.uniform(-.004, .004) for i in range(300)]
 c = clocks({0: real}, 30); check("a true clock that trembles: no fault, not computed", not c["back"] and not c["gaps"] and not c["rate"] and not c["made_up"], c)
 c = clocks({0: real[:100] + [t + .5 for t in real[100:]]}, 30); check("half a second gone in it is found, at its frame", list(c["gaps"]) == [0] and c["gaps"][0][0][0] == 99 and len(c["gaps"][0]) == 1, c)
@@ -46,6 +54,17 @@ check("rows that fit their stored figures: silent", al(rows) == {"compared": 2, 
 x = al([*rows[:150], (rows[150][0], 9.0), *rows[151:]]); check("one changed number is found in its episode and joint", list(x["episodes"]) == [1] and "highest value of action 2" in x["episodes"][1] and "say 9" in x["episodes"][1], x)
 check("a second cut out", list(al(rows[:40] + rows[70:], e=E[30:])["episodes"]) == [0]); check("another number of columns", "has 1 columns, its stored figures have 2" in al([q[:1] for q in rows])["episodes"][0])
 check("no figures, or ones that aren't numbers: not compared, no crash", al(rows, {})["compared"] == 0 and al(rows, {0: {"action": {"min": None, "max": ["a"], "mean": [1]}}})["compared"] == 0 and al([(float("nan"), 1.0)] * 200)["compared"] == 0)
+f32 = lambda x: struct.unpack("f", struct.pack("f", x))[0]
+def adds(v):  # as recording software does: row by row, in 32 bits
+    s = 0.0
+    for x in v: s = f32(s + x)
+    return s / len(v)
+parked = [(f32(179.91), f32(r.uniform(-90, 90))) for _ in range(18000)]; g = {0: {"action": {**fig(parked), "mean": [adds(c) for c in zip(*parked)]}}}; z = [0] * len(parked)
+check("HONEST: ten minutes with a parked joint, its average added up in 32 bits", abs(g[0]["action"]["mean"][0] - parked[0][0]) > .015 and al(parked, g, z) == {"compared": 1, "episodes": {}}, (g, al(parked, g, z)))
+check("one number changed in it is still found", 0 in al([*parked[:9], (parked[9][0], 200.0), *parked[10:]], g, z)["episodes"])
+fine = [(r.uniform(-90, 90), 60 + r.uniform(0, 1)) for _ in range(300)]; g, z = {0: {"action": fig(fine)}}, [0] * 300
+check("HONEST: rows rounded to two digits or to 16 bits after the figures were made", all(not al([tuple(map(cut, p)) for p in fine], g, z)["episodes"] for cut in (lambda x: round(x, 2), lambda x: struct.unpack("e", struct.pack("e", x))[0])))
+check("rounded, and one number changed", 0 in al([(round(a, 2) + 5 * (i == 7), round(b, 2)) for i, (a, b) in enumerate(fine)], g, z)["episodes"])
 NEW = {"fps": 30, "total_episodes": 3, "total_frames": 300, "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4", "features": {"top": {"dtype": "video"}, "action": {"dtype": "float32"}}}
 OLD = {**NEW, "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"}
 came = {0: 100, 1: 100, 2: 100}; T, N = {e: even[:100] for e in came}, {e: list(range(100)) for e in came}
@@ -55,6 +74,8 @@ with tempfile.TemporaryDirectory() as t:
     put(old / "meta/episodes.jsonl", "".join(json.dumps({"episode_index": e, "length": 100}) + "\n" for e in came))
     put(old / "meta/episodes_stats.jsonl", "broken\n[1]\n" + "".join(json.dumps({"episode_index": e, "stats": {**S[e], "top": {"min": [0]}}}) + "\n" for e in S)); check("stored figures in the older layout", al(rows, figures(old)) == {"compared": 2, "episodes": {}})
     for e in came: put(old / f"videos/chunk-000/top/episode_{e:06d}.mp4", mp4([1] * 100))
+    whole = (old / "meta/episodes.jsonl").read_text(); put(old / "meta/episodes.jsonl", whole.replace('{"episode_index": 1, "length": 100}', '{"episode_ind')); d = delivery(str(old), OLD, came, T, N)
+    check("HONEST: a damaged line in the list accuses nobody of not being in it, and is said", not faults(d) and "can't be read: a line of" in " ".join(delivery_lines({"delivery": d})), (faults(d), delivery_lines({"delivery": d}))); put(old / "meta/episodes.jsonl", whole)
     d = delivery(str(old), OLD, came, T, N); check("one video per episode, all agrees: silent", not faults(d) and not delivery_lines({"delivery": d}) and d["videos"] == 3, (faults(d), delivery_lines({"delivery": d})))
     put(old / "videos/chunk-000/top/episode_000001.mp4", mp4([1] * 130)); d = delivery(str(old), OLD, came, T, N)
     check("30 pictures too many are found in their episode", list(faults(d)) == [1] and "130 pictures for 100 frames" in faults(d)[1][0][1], faults(d))

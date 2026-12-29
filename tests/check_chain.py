@@ -228,6 +228,28 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     r = look(str(d / "a.mcap"), w2, key)
     check(r.grades()["L1 integrity"] == "PASS", "the last 25 s without a head: still PASS", r)
 
+    # ---- added to a sealed log
+    def program(t, *names):
+        b = json.dumps({"every_s": 5, "topics": {"/cmd_vel": {"from": names}}}).encode() + b"\0"
+        return dict(t=t0 + int(t * NS), topic="/quaill/sources", enc="cdr", sn="std_msgs/msg/String", se="ros2msg", sd=b"string data\n", data=b"\0\1\0\0" + struct.pack("<I", len(b)) + b)
+    half = [m for m in clean if at(m) < 90]
+    ms, w = seal(sorted(half + [program(t + 0.3, "/planner") for t in range(0, 90, 5)], key=lambda m: m["t"]))
+    w2.write_text(json.dumps(w))
+    r = look(save(d / "a.mcap", ms), w2, key)
+    check("MESSAGE_UNCHAINED" not in codes(r, "fail") and [p.name for p in r.sources.programs] == ["/planner"], "sealed lists of connected programs: used, no finding", r)
+    r = look(save(d / "a.mcap", ms + [program(t + 0.4, "/planner", "/joy_teleop") for t in range(40, 60, 5)]), w2, key)
+    check("MESSAGE_UNCHAINED" in codes(r, "fail") and [p.name for p in r.sources.programs] == ["/planner"], "lists that name one more program, added later: fails, and they aren't used", r)
+    hole = [m for m in clean if not 40 <= at(m) < 44]
+    ms, w = seal(hole)
+    w2.write_text(json.dumps(w))
+    fill = [dict(m, t=m["t"] + 20 * NS) for m in clean if 20 <= at(m) < 24 and not m["topic"].startswith("/quaill/")]
+    r = look(save(d / "a.mcap", ms + fill), w2, key)
+    check("GAP_UNSEALED" in codes(r, "warn") and r.grades()["L2 completeness"] == "PARTIAL", "four seconds that weren't recorded, filled with copies of other messages: not PASS", r)
+    ms, w = seal(clean)
+    w2.write_text(json.dumps(w))
+    r = look(save(d / "a.mcap", ms + [dict(m, topic="/camera/info") for m in fill]), w2, key)
+    check("GAP_UNSEALED" not in codes(r, "warn") and r.grades()["L2 completeness"] == "PASS", "a topic that nobody seals, beside sealed ones: no gap is claimed", r)
+
     # ---- beside the messages
     r = look(save(d / "a.mcap", clean, attach=["front.mp4"]), wit, key)
     check(r.exit_code == 0 and any(f.code == "NOT_IN_CHAIN" and "front.mp4" in f.message for f in r.findings), "an attached video: named as not sealed", r)

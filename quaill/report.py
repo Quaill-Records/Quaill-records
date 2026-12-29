@@ -21,7 +21,10 @@ def parse_time(s: str, start_ns: int) -> int:
     if m:
         h = int(m.group(1) or 0)
         return start_ns + int((h * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * NS)
-    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"{s!r} is no time that this program reads. Write 5:30 or 330 (minutes and seconds, or seconds, from the start of the log), or 2026-10-23T18:05:30Z") from None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return int(dt.timestamp() * NS)
@@ -246,7 +249,10 @@ def drove_rows(rep: Report) -> list[tuple[int, int, str, str, str]]:
 
 
 def drove_numbers(rep: Report) -> dict | None:
-    """How much of the driving a person did, as far as the commands show it. None when the log doesn't show when the robot was being driven."""
+    """How much of the driving a person did, as far as the commands show it. None when the log doesn't show when the robot was being driven, or
+    says itself who was in control: then `verify` answers, and a count from the commands alone would contradict it."""
+    if rep.control and rep.control.present:
+        return None
     moving = rep.control.moving if rep.control else []
     total = sum(b - a for a, b in moving)
     if not total:
@@ -275,7 +281,7 @@ def number_lines(n: dict) -> list[str]:
 
 def drove_total(reps: list[Report]) -> dict:
     """The same numbers over several logs. Logs that can't give them are counted, not hidden."""
-    parts = [n for r in reps if (n := None if r.error or (r.control and r.control.present) else drove_numbers(r))]
+    parts = [n for r in reps if (n := None if r.error else drove_numbers(r))]
     out = {k: sum(p[k] for p in parts) for k in ("driving_ns", "person_ns", "takeovers")}
     return {**out, "longest_without_person_ns": max((p["longest_without_person_ns"] for p in parts), default=0), "logs": len(reps), "logs_counted": len(parts)}
 
@@ -302,11 +308,39 @@ def drove_json(rep: Report) -> dict:
         "end_ns": log.end,
         **({"setup": rep.setup.to_dict()} if rep.setup else {}),
         "control_reports": bool(rep.control and rep.control.present),
-        "person_driving": [{"start_ns": a, "end_ns": b, "commands": topic, "evidence": why, "joystick": stick or None} for a, b, topic, why, stick in drove_rows(rep)],
+        "person_driving": None if rep.control and rep.control.present else [{"start_ns": a, "end_ns": b, "commands": topic, "evidence": why, "joystick": stick or None} for a, b, topic, why, stick in drove_rows(rep)],
         "numbers": drove_numbers(rep),
         "planned_in_steps": rep.control.planned if rep.control else [],
         "facts": [{"code": f.code, "message": f.message} for f in [*(f for f in rep.format_findings if f.code in (*STATED, *SETUP)), *(rep.control.findings if rep.control else [])] if f.code != "CONTROL_ABSENT"],
     }
+
+
+def _own(rep: Report) -> list[str]:
+    """the answer for a log with its own control reports: the same one that the web page gives (quaill/plain.py)"""
+    from .plain import facts
+
+    d = facts(rep)
+    p = Path(rep.path)
+    beside = any(x.exists() for x in (p.with_name(p.name + ".witness.json"), p / "witness.json", p / "witness"))
+    L = [f"{d['head'].upper()}.", d["sub"], *(["A witness file lies next to this log and was NOT compared here. Only that can show whether the end was cut off or the whole log was made again: quaill verify <log>"] if beside else []),
+         *([d["split"]] if d["split"] else []), ""]
+    if d["person"]:
+        L += ["A person, by the robot's own reports or by its commands:"] + [f"  {fmt_rel(a, d['start'])} - {fmt_rel(b, d['start'])}" for a, b in d["person"][:12]] + ([f"  and {len(d['person']) - 12} more"] if len(d["person"]) > 12 else []) + [""]
+    for i, (asked, answer, why) in enumerate(d["rows"]):
+        if i or answer != "No change found":  # the first is about the seal, and this command didn't look for a witness file
+            L.append(f"{asked} {answer}. {why}".rstrip())
+    return L + ["", "Seals, witness files and every finding: quaill verify <log>"]
+
+
+def _contents(log) -> list[str]:
+    """what a log holds that can't show who was driving"""
+    kinds = {m.topic: (m.schema_name or "").rsplit("/", 1)[-1] for m in log.messages}
+    most = log.topic_counts.most_common()
+    if not most:
+        return ["There are no messages in it."]
+    wide = min(48, max(len(t) for t, _ in most[:6]))
+    return [f"What is in it, {len(most)} topic{'s' if len(most) > 1 else ''}:", *(f"  {t:<{wide}}  {n:>9,}  {kinds.get(t, '')}".rstrip() for t, n in most[:6]), *([f"  and {len(most) - 6} more"] if len(most) > 6 else []),
+            "What would settle it: a recording that also has the drive commands on their way to the motors, and the joystick's own messages."]
 
 
 def render_drove(rep: Report) -> str:
@@ -318,7 +352,7 @@ def render_drove(rep: Report) -> str:
         for f in rep.format_findings:
             if f.code in STATED and f.severity == "fail":
                 L += [f"THIS LOG WAS CHANGED. {f.message[0].upper()}{f.message[1:]}.", ""]
-        L.append("This log has its own control reports. Who was in control, and whether the commands agree: quaill verify <log>")
+        L += _own(rep)
         return _text(L)
     rows = drove_rows(rep)
     if rows:
@@ -350,6 +384,7 @@ def render_drove(rep: Report) -> str:
         L.append("CAN'T TELL. This log has no drive commands of a kind that this tool reads, so there is nothing in it that could show who was driving.")
         if own := hint(log):
             L.append(own)
+        L += _contents(log)
     else:
         L.append(f"NO SIGN OF A PERSON DRIVING was found in the commands{', IF THE SETUP FILE IS RIGHT' if any(f.code == 'SETUP_LEFT_OUT' for f in rep.format_findings) else ''}. That is not proof the robot drove itself.")
     if ct and ct.arms and ct.wheels and not any(why == "arm" for *_, why, _ in rows):
@@ -386,7 +421,7 @@ def render_who(rep: Report, at: str) -> str:
     ct = rep.control
     rel = fmt_rel(t, log.start)
     if not ct or not ct.present:
-        return f"{rel}: no control reports in this log; who was in control cannot be determined"
+        return f"{rel}: no control reports in this log; who was in control cannot be determined. 'quaill drove' looks at the commands instead"
     if t < log.start or t > log.end:
         return f"{rel} is outside the log ({fmt_rel(log.start, log.start)} - {fmt_rel(log.end, log.start)})"
     s = ct.who_at(t)

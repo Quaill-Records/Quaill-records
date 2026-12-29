@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from glob import glob
 from pathlib import Path
 
-from . import __version__
+from . import __version__, table
 from .checks.profile import list_profiles
 from .engine import Report, run
 from .findings import clean, fmt_abs
@@ -110,12 +110,31 @@ def cmd_setup(a) -> int:
     except FileExistsError:
         print(f"error: {a.out} is already there, and it may hold answers. Give another name", file=sys.stderr)
         return 2
-    print(clean(f"Wrote {a.out}. Fill in the lists, then: quaill drove {a.log} --setup {a.out}"))
+    print(clean(f"Wrote {a.out}. Fill in the lists, then: quaill {_typed(['drove', a.log, '--setup', a.out])}"))
     return 0
 
 
+def _typed(words: list[str]) -> str:
+    """a command line as this computer's shell wants it, with quotes around names that have spaces"""
+    return subprocess.list2cmdline(words) if os.name == "nt" else shlex.join(words)
+
+
+def _seconds(text: str) -> float:
+    try:
+        n = float(text)
+    except ValueError:
+        n = 0.0
+    if not 0 < n < 1e9:  # 0 or less would call every pause between two messages a gap
+        raise argparse.ArgumentTypeError(f"{text!r} should be a number of seconds, more than 0")
+    return n
+
+
 def cmd_verify(a) -> int:
-    _named(a.log, a.witness, a.pubkey, a.tsa_cert, a.map, a.claims, a.setup)
+    given = (a.log, a.witness, a.pubkey, a.tsa_cert, a.map, a.claims, a.setup)
+    _named(*given)
+    if a.out and Path(a.out).exists() and any(x and Path(x).exists() and Path(x).samefile(a.out) for x in given):
+        print(clean(f"error: --out {a.out} is one of the files to read, and the report would overwrite it. Give another name"), file=sys.stderr)
+        return 2
     rep = run(a.log, a.profile, a.witness, a.gap_seconds, a.pubkey, a.tsa_cert, a.map, a.claims, setup=_told(a))
     if a.json:
         print(json.dumps(render_json(rep), indent=2))
@@ -202,8 +221,8 @@ def _closing(path: str, sha: str | None, start: int | None, command: list[str]) 
     if not sha and p.is_file():
         sha = _sha_file(p)[0]
     when = "" if start is None else f", recorded {fmt_abs(start)[:16].replace('T', ' ')} UTC by its own clock" if start > 10**18 else ", it doesn't say when it was recorded"  # a clock that was never set begins in 1970
-    said = subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
-    return clean(f"File {p.name or path}{f", SHA-256 {sha}{' over the files in it' if p.is_dir() else ''}" if sha else ''}{when}. Checked {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC with quaill-records {__version__}: quaill {said}")
+    seal = f", SHA-256 {sha}{' over the files in it' if p.is_dir() else ''}" if sha else ""
+    return clean(f"File {p.name or path}{seal}{when}. Checked {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC with quaill-records {__version__}: quaill {_typed(command)}")
 
 
 def _short(text: str) -> str:
@@ -258,10 +277,15 @@ def cmd_drove(a) -> int:
     if (a.commands or a.setup) and all(is_dataset(x) or is_flight_log(x) for x in paths):
         print(f"error: {'--commands names a topic' if a.commands else '--setup is about the topics'} of a ROS log, and this is " + ("a dataset" if is_dataset(paths[0]) else "a flight log"), file=sys.stderr)
         return 2
-    found = []
+    if a.csv and (no := table.writable(a.csv)):
+        print(f"error: {clean(no)}", file=sys.stderr)
+        return 2
+    found, rows = [], []
     for x in paths:
         r = _drove_one(x, a)
         found.append(r)
+        if a.csv:
+            rows.append(table.row(r["kind"], x, r["data"], r["short"]))
         if not a.json:
             print(("" if len(found) == 1 else "\n\n") + (clean(x) + "\n" if r["wrong"] and len(paths) > 1 else "") + r["text"] + "\n\n" + r["closing"], flush=True)
             r["text"] = ""
@@ -282,6 +306,9 @@ def cmd_drove(a) -> int:
             print(f"\n\nIN SHORT, {len(found)} logs:\n" + "\n".join(f"  {n:<{wide}}  {r['short']}" for n, r in zip(names, found)))
         if left:
             print("\n" + left)
+    if a.csv:
+        table.write(a.csv, rows)
+        print(clean(f"Table: {a.csv}, {len(rows)} log{'s' if len(rows) > 1 else ''}, {sum(not r['why_not_counted'] for r in rows)} counted. 'Seen' is the time that shows a person driving; 'at most' adds all the time in which nobody can tell. It isn't an intervention rate: prompts, resets and stops aren't in it."), file=sys.stderr)
     if unread:
         print(clean(f"NOT LOOKED AT: {len(unread)} other log(s) in the same folder, because it was read as one dataset: {', '.join(Path(x).name for x in unread[:12])}{' and others' if len(unread) > 12 else ''}. Give them by name, or as *.ulg"), file=sys.stderr if a.json else sys.stdout)
     if unread or any(r["wrong"] for r in found):
@@ -306,6 +333,16 @@ def cmd_phone(a) -> int:
 
 
 def cmd_gen(a) -> int:
+    there = next((x for x in (a.out, a.out + ".witness.json", a.out + ".pubkey.pem") if os.path.lexists(x)), None)
+    if there:  # it may be a real recording, or a folder with anything in it
+        print(clean(f"error: {there} is already there, and it would be deleted. Give a name that is free"), file=sys.stderr)
+        return 2
+    if a.defect and a.duration is not None:
+        print("error: the defects sit at fixed times of the log, so --defect doesn't go with --duration", file=sys.stderr)
+        return 2
+    if a.scenario == "ros1-plain" and (a.defect or a.container != "mcap" or a.encoding != "json"):
+        print("error: ros1-plain is one plain ROS 1 bag: --defect, --container and --encoding do nothing there", file=sys.stderr)
+        return 2
     info = generate(a.out, a.scenario, a.defect, not a.no_witness, a.seed, a.duration, encoding=a.encoding, container=a.container, sign=not a.no_sign, key_type=a.key_type)
     print(json.dumps(info, indent=2))
     return 0
@@ -315,11 +352,15 @@ def cmd_stamp(a) -> int:
     """Ask a timestamp authority for a receipt on every witness head that has none, and write the file back."""
     from .receipts import request_receipt
 
+    _named(a.witness)
     p = Path(a.witness)
     files = sorted(p.glob("*.json")) if p.is_dir() else [p]
     total = 0
     for f in files:
-        w = json.loads(f.read_text(encoding="utf-8"))
+        try:
+            w = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            raise ValueError(f"{f} is not a witness file: it isn't JSON. The witness is the file that the recorder wrote beside the log (witness-<session>.json or <log>.witness.json)") from None
         if not isinstance(w, dict) or not isinstance(w.get("entries"), list):
             if p.is_dir():
                 continue
@@ -353,36 +394,44 @@ def cmd_profiles(a) -> int:
     return 0
 
 
+def _demo_one(job) -> tuple[tuple, bool, str]:
+    """one planted case: (its row, as expected?, the full report if it is wanted)"""
+    outdir, c, encoding, gap, verbose = job
+    tag = f"{c['scenario']}-{c['defect'] or 'clean'}" + ("" if c["witness"] else "-nowitness") + ("" if c["pubkey"] else "-nopubkey") + (f"-{c['point_at']}-alone" if c["point_at"] else "") + (f"-{c['container']}" if c["container"] != "mcap" else "") + (f"-{encoding}" if encoding == "cdr" else "")
+    if c["scenario"] == "ros1-plain":
+        out = str(outdir / f"{tag}.bag")
+    elif c["container"] == "mcap":
+        out = str(outdir / f"{tag}.mcap")
+    else:
+        out = str(outdir / tag)
+    info = generate(out, c["scenario"], c["defect"], c["witness"], encoding=encoding if encoding != "ros1" else "json", container=c["container"])
+    target = info.get("path") or info.get("bag")
+    witness = info.get("witness") if c["witness"] else ""
+    pubkey = info.get("pubkey") if c["pubkey"] and info.get("pubkey") else ""
+    if c["point_at"] == "db3":
+        target = str(next(Path(out).glob("*.db3")))
+    rep = run(target, c["profile"], witness, gap, pubkey)
+    found = rep.has(c["code"]) if c["code"] else True
+    ok = found and rep.exit_code == c["exit"]
+    row = (Path(target).name if c["point_at"] != "db3" else f"{Path(out).name}/{Path(target).name}", encoding, c["note"], c["code"] or "-", "yes" if found else "NO", rep.exit_code, "ok" if ok else "MISMATCH")
+    return row, ok, render_text(rep) if verbose or (not ok and rep.error) else ""
+
+
 def cmd_demo(a) -> int:
+    from concurrent.futures import ProcessPoolExecutor
+
     outdir = Path(a.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    jobs = [(outdir, c, e, a.gap_seconds, a.verbose) for c in DEMO_CASES for e in c["encodings"] if a.encoding == "both" or e in (a.encoding, "ros1")]
     rows = []
     all_ok = True
-    for c in DEMO_CASES:
-        for encoding in c["encodings"]:
-            if a.encoding != "both" and encoding not in (a.encoding, "ros1"):
-                continue
-            tag = f"{c['scenario']}-{c['defect'] or 'clean'}" + ("" if c["witness"] else "-nowitness") + ("" if c["pubkey"] else "-nopubkey") + (f"-{c['container']}" if c["container"] != "mcap" else "") + (f"-{encoding}" if encoding == "cdr" else "")
-            if c["scenario"] == "ros1-plain":
-                out = str(outdir / f"{tag}.bag")
-            elif c["container"] == "mcap":
-                out = str(outdir / f"{tag}.mcap")
-            else:
-                out = str(outdir / tag)
-            info = generate(out, c["scenario"], c["defect"], c["witness"], encoding=encoding if encoding != "ros1" else "json", container=c["container"])
-            target = info.get("path") or info.get("bag")
-            witness = info.get("witness") if c["witness"] else ""
-            pubkey = info.get("pubkey") if c["pubkey"] and info.get("pubkey") else ""
-            if c["point_at"] == "db3":
-                target = str(next(Path(out).glob("*.db3")))
-            rep = run(target, c["profile"], witness, a.gap_seconds, pubkey)
-            print(f"\r{len(rows) + 1} logs checked", end="", file=sys.stderr, flush=True)
-            found = rep.has(c["code"]) if c["code"] else True
-            ok = found and rep.exit_code == c["exit"]
+    with ProcessPoolExecutor(max(1, min(8, (os.cpu_count() or 2) - 1))) as pool:
+        for row, ok, text in pool.map(_demo_one, jobs):
+            rows.append(row)
             all_ok &= ok
-            rows.append((Path(target).name if c["point_at"] != "db3" else f"{Path(out).name}/{Path(target).name}", encoding, c["note"], c["code"] or "-", "yes" if found else "NO", rep.exit_code, "ok" if ok else "MISMATCH"))
-            if a.verbose or (not ok and rep.error):
-                print(render_text(rep))
+            print(f"\r{len(rows)} of {len(jobs)} logs checked", end="", file=sys.stderr, flush=True)
+            if text:
+                print(text)
                 print("=" * 100)
     print("\r" + " " * 30 + "\r", end="", file=sys.stderr, flush=True)
     w = max(len(r[0]) for r in rows)
@@ -406,18 +455,18 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--pubkey", default=None, help="the device's public key to check link signatures against: Ed25519 or ECDSA P-256, as PEM or hex (the type is read from the key) (default: <log>.pubkey.pem or <bag_dir>/device.pubkey.pem if present; '' for none)")
     v.add_argument("--tsa-cert", default=None, help="the timestamp authority's certificate (PEM or DER) to check RFC 3161 receipts against, instead of the one embedded in each receipt")
     v.add_argument("--map", default=None, help="a JSON file that points the profile's items and events at this fleet's own topics and field names (see quaill/profiles/MAPPING.md)")
-    v.add_argument("--claims", default=None, help="who was driving according to somebody (JSON, CSV or a JSONL event log, see quaill/claims.py), held against the log's own commands")
+    v.add_argument("--claims", default=None, help="who was driving according to somebody, held against the log's own commands. A CSV file with the first line from,to,who and then lines such as 0:00,1:30,autonomous (who: human, autonomous, nobody or unknown), or the same as JSON or a JSONL event log")
     v.add_argument("--setup", default=None, metavar="FILE", help="what you know about this robot's topics (see: quaill setup)")
     v.add_argument("--json", action="store_true", help="print JSON instead of text")
     v.add_argument("--out", default=None, help="also write the JSON report here")
-    v.add_argument("--gap-seconds", type=float, default=2.0, help="silence longer than this is a gap (default 2.0)")
+    v.add_argument("--gap-seconds", type=_seconds, default=2.0, help="silence longer than this is a gap (default 2.0)")
     v.set_defaults(fn=cmd_verify)
 
     wq = sub.add_parser("who", help="who was in control at a given time")
     wq.add_argument("log")
     wq.add_argument("--at", required=True, help="time: '5:30' or '330' (from log start) or ISO-8601")
     wq.add_argument("--witness", default=None)
-    wq.add_argument("--gap-seconds", type=float, default=2.0)
+    wq.add_argument("--gap-seconds", type=_seconds, default=2.0)
     wq.set_defaults(fn=cmd_who)
 
     dr = sub.add_parser("drove", help="when was a person driving? For an ordinary log, worked out from the commands themselves")
@@ -426,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     dr.add_argument("--commands", action="append", default=[], metavar="TOPIC", help="this topic steers the robot, in a message type of your own; may be given several times (ROS logs only)")
     dr.add_argument("--setup", default=None, metavar="FILE", help="what you know about this robot's topics: which one reaches the motors, which ones a person or software writes (see: quaill setup; ROS logs only)")
     dr.add_argument("--said", choices=["autonomous", "person"], help="somebody's word for the whole run: does the log fit it? Exit code 0 yes, 1 no, 3 nothing against it or can't tell")
+    dr.add_argument("--csv", default="", metavar="FILE", help="also write a table with one row for each log: time driven, a person seen, software seen, can't tell")
     dr.add_argument("--strict", action="store_true", help="exit code 1 when the log contradicts itself, is damaged or probably misses readings. Without it, 0 only means that the file was read")
     dr.set_defaults(fn=cmd_drove)
 
@@ -446,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--defect", default=None, help="planted defect; see 'quaill defects'")
     g.add_argument("--no-witness", action="store_true")
     g.add_argument("--seed", type=int, default=1)
-    g.add_argument("--duration", type=float, default=None)
+    g.add_argument("--duration", type=_seconds, default=None, help="seconds (default 600 for delivery, 300 for the two vehicle scenarios, 60 for ros1-plain); not together with --defect")
     g.add_argument("--encoding", default="json", choices=["json", "cdr"], help="cdr writes real ros2msg schemas and CDR bytes like rosbag2 (delivery scenario only)")
     g.add_argument("--container", default="mcap", choices=sorted(CONTAINERS), help="see 'quaill defects' for descriptions")
     g.add_argument("--no-sign", action="store_true", help="do not sign links with the demo device key")
@@ -475,8 +525,14 @@ def main(argv: list[str] | None = None) -> int:
     for s in (sys.stdout, sys.stderr):  # Windows writes files in an alphabet of 256 letters otherwise, and stops at the first name that has others
         if hasattr(s, "reconfigure"):
             s.reconfigure(errors="backslashreplace", **({} if s.isatty() or os.environ.get("PYTHONIOENCODING") else {"encoding": "utf-8"}))
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv:  # not 0: a script whose list of logs came out empty has checked nothing
+        print("Who was driving, by the log itself:      quaill robot.mcap\nWas a sealed log changed, is a part gone: quaill verify robot.mcap\nEverything else:                         quaill --help")
+        return 2
+    if argv[0] not in sub.choices and not argv[0].startswith("-") and (Path(argv[0]).exists() or any(c in argv[0] for c in "*?[./\\")):
+        argv = ["drove", *argv]
     a = p.parse_args(argv)
-    a.argv = sys.argv[1:] if argv is None else argv
+    a.argv = argv
     try:
         return a.fn(a)  # --witness "" means: do not look for a default witness file
     except KeyboardInterrupt:

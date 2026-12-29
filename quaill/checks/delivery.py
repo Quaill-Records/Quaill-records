@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import struct
 from pathlib import Path
 
 from ..mp4 import NotMp4, contents
@@ -25,18 +26,21 @@ def _number(x) -> int | None:
         return None
 
 
-def listed(p: Path) -> tuple[list[dict], bool]:
-    """the dataset's own list of episodes, and whether it was found"""
+def listed(p: Path, torn: list | None = None) -> tuple[list[dict], bool]:
+    """the dataset's own list of episodes, and whether it was found. torn: gets the parts of it that can't be read"""
+    torn = [] if torn is None else torn
     out: list[dict] = []
     old = p / "meta" / "episodes.jsonl"
     if old.is_file():
         for line in old.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 r = json.loads(line)
-            except ValueError:
-                continue
+            except (ValueError, RecursionError):
+                r = None
             if isinstance(r, dict) and _number(r.get("episode_index")) is not None:
                 out.append(r)
+            elif line.strip():
+                torn.append("a line of meta/episodes.jsonl")
         return out, bool(out)
     if not (p / "meta" / "episodes").is_dir():
         return out, False
@@ -48,6 +52,7 @@ def listed(p: Path) -> tuple[list[dict], bool]:
             want = [n for n in pq.read_schema(f).names if n in ("episode_index", "length") or re.fullmatch(r"videos/.+/(chunk_index|file_index|from_timestamp|to_timestamp)", n)]
             out += [r for r in pq.read_table(f, columns=want).to_pylist() if _number(r.get("episode_index")) is not None]
         except (OSError, pa.ArrowException, ValueError, KeyError):
+            torn.append(f.relative_to(p).as_posix())
             continue
     return out, bool(out)
 
@@ -108,24 +113,50 @@ def spans(rows: list[dict], fps: float) -> dict[str, list[tuple[int, int, int]]]
     return out
 
 
+def _seconds(t: list[float], fps: float) -> list[float]:
+    """some datasets count in thousandths, millionths or billionths of a second"""
+    mean = (t[-1] - t[0]) / (len(t) - 1)
+    unit = next((u for u in (1e3, 1e6, 1e9) if fps and 0.5 < mean * fps / u < 2), 1)
+    return [x / unit for x in t] if unit > 1 else t
+
+
+def _computed(t: list[float], fps: float) -> bool:
+    """is it only the frame number divided by the rate, written out in full, or rounded or cut to so many digits?"""
+    if all(abs(x - t[0] - i / fps) < 2e-4 + 2e-7 * abs(x) for i, x in enumerate(t)):
+        return True
+    near = lambda x: 1e-6 + 2e-7 * abs(x)
+    return any(all(abs(x - t[0] - cut(i / fps * d + 1e-6) / d) < near(x) for i, x in enumerate(t)) for d in (100, 1000) for cut in (round, math.floor))
+
+
 def clocks(times: dict[int, list[float]], fps: float) -> dict:
-    """the time column, episode by episode. {"back": [episode], "gaps": {episode: [(frame, seconds)]}, "rate": {episode: rate}, "made_up": bool}"""
-    back, gaps, rate, exact = [], {}, {}, 0
+    """the time column, episode by episode. {"back": [episode], "gaps": {episode: [(frame, seconds)]}, "rate": {episode: rate}, "made_up": bool,
+    "coarse": [episode whose time was stored with too few digits to say anything], "agrees": how many run at the stated rate}"""
+    back, gaps, rate, exact, coarse, agrees = [], {}, {}, 0, [], 0
     for e, t in times.items():
         if len(t) < 3 or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in t):
             continue
+        if max(map(abs, t)) * 2 ** -23 > 0.2 / (fps or 30) and all(x == struct.unpack("f", struct.pack("f", x))[0] for x in t if abs(x) < 1e38) and len(set(t)) < len(t):  # seconds since 1970 in 32 bits: they move in steps of two minutes
+            coarse.append(e)
+            continue
+        t = _seconds(t, fps)
         steps = [b - a for a, b in zip(t, t[1:])]
         if any(s <= 0 for s in steps):
             back.append(e)
             continue
         usual = sorted(steps)[len(steps) // 2]
-        if fps and abs(1 / usual / fps - 1) > FAR:
-            rate[e] = 1 / usual
+        most = 1.6 * max(usual, math.fsum(steps) / len(steps))
+        even = [s for s in steps if s <= most]
+        mean = math.fsum(even) / len(even)  # a clock that only counts in steps of 10 ms shows 30 and 40: the middle one says 33 a second, all of them say 30
+        if fps and abs(1 / usual / fps - 1) > FAR and abs(1 / mean / fps - 1) > FAR:
+            rate[e] = 1 / mean
+        else:
+            agrees += 1
+        usual = max(usual, mean)
         g = [(i, s) for i, s in enumerate(steps) if s > 1.6 * usual and s > usual + 1e-3]
         if g:
             gaps[e] = g
-        exact += bool(fps) and all(abs(x - t[0] - i / fps) < 2e-4 + 2e-7 * abs(x) for i, x in enumerate(t))
-    return {"back": back, "gaps": gaps, "rate": rate, "made_up": bool(times) and exact > 0.9 * len(times)}
+        exact += bool(fps) and _computed(t, fps)
+    return {"back": back, "gaps": gaps, "rate": rate, "made_up": bool(times) and exact > 0.9 * len(times), "coarse": coarse, "agrees": agrees}
 
 
 def figures(p: Path) -> dict[int, dict[str, dict[str, list]]]:
@@ -160,6 +191,17 @@ def figures(p: Path) -> dict[int, dict[str, dict[str, list]]]:
     return out
 
 
+def _rounding(v, average: bool) -> float:
+    """how far a stored figure may lie beside its rows only because one of the two was rounded: the rows to so many digits or to 16 bits after the figure
+    was made, or the average, which recording software adds up in 32 bits, row by row"""
+    far = max(map(abs, v))
+    own = sorted(set(v))
+    grid = min((b - a for a, b in zip(own, own[1:])), default=0.0)  # the rows lie on steps of this size
+    half = far * 2 ** -11 if len(own) > 1 and all(abs(x) < 65504 and struct.unpack("e", struct.pack("e", x))[0] == x for x in own) and any(x != round(x) for x in own) else 0.0
+    grid = grid if own != [round(x) for x in own] else 0.0  # whole numbers may be what the sensor counts
+    return max(2 * grid / len(v) ** 0.5 if average else 0.51 * grid, half, 3e-8 * len(v) * far * 1.5 if average else 0.0)
+
+
 def altered(stored: dict, columns: dict[str, list], episodes: list[int]) -> dict:
     """Are the rows still the ones the stored figures were made from? {"compared": how many episodes, "episodes": {episode: what doesn't fit}}.
     Somebody who works the figures out again after a change isn't found, nor is a change that keeps all three."""
@@ -186,7 +228,7 @@ def altered(stored: dict, columns: dict[str, list], episodes: list[int]) -> dict
                 low, high = min(v), max(v)
                 for w, name, real in (("min", "lowest", low), ("max", "highest", high), ("mean", "average", math.fsum(v) / len(v))):
                     off = abs(s[w][j] - real)
-                    if off > CLOSE * max(abs(real), 1) and off / max(high - low, 1e-9) > worst[0]:
+                    if off > CLOSE * max(abs(real), 1) and off / max(high - low, 1e-9) > worst[0] and off > _rounding(v, w == "mean"):
                         worst = (off / max(high - low, 1e-9), f"the {name} value of {c} {j + 1} is stored as {s[w][j]:.5g}, its rows say {real:.5g}")
             if worst[1]:
                 out["episodes"].setdefault(e, worst[1])
@@ -198,17 +240,19 @@ def delivery(path: str, info: dict, came: dict[int, int], times: dict[int, list[
     """came: rows per episode; times and numbers: its time and frame_index columns"""
     p, fps = Path(path), info.get("fps")
     fps = float(fps) if isinstance(fps, (int, float)) and math.isfinite(fps) and fps > 0 else 0.0
-    rows, found = listed(p)
+    torn: list[str] = []
+    rows, found = listed(p, torn)
     want = {_number(r["episode_index"]): _number(r.get("length")) for r in rows}
     out: dict = {"listed": len(want) if found else None, "came": len(came), "stated": _number(info.get("total_episodes")), "stated_frames": _number(info.get("total_frames")), "frames": sum(came.values())}
     out["absent"] = sorted(e for e in want if e not in came)
-    out["extra"] = sorted(e for e in came if e not in want) if found else []
+    out["extra"] = sorted(e for e in came if e not in want) if found and not torn else []  # it may stand in the part that can't be read
+    out["torn"] = torn
     out["length"] = {e: (n, want[e]) for e, n in came.items() if want.get(e) is not None and want[e] != n} if not broken else {}
     out["skips"] = {e: k for e, v in numbers.items() if all(isinstance(x, (int, float)) for x in v) and (k := [i for i, (a, b) in enumerate(zip(v, v[1:])) if b != a + 1])}
     out["clock"] = clocks(times, fps)
     out["spans"] = spans(rows, fps)
     out["misplaced"] = misplaced(rows)
-    whole = not found or set(want) == set(range(len(want))) and out["stated"] in (None, len(want))  # part of a list says too little about a video that several episodes share
+    whole = not found and not torn or set(want) == set(range(len(want))) and out["stated"] in (None, len(want))  # part of a list says too little about a video that several episodes share
     ends: dict = {}
     for r in rows:
         for k, x in r.items():
@@ -292,6 +336,10 @@ def delivery_lines(d: dict) -> list[str]:
     if not x:
         return []
     F, L = faults(x), []
+    if x.get("torn"):
+        L.append(f"{len(x['torn'])} part(s) of the dataset's own list can't be read: {', '.join(dict.fromkeys(x['torn'][:20]))}. An episode that isn't in the rest of it isn't named here.")
+    if (x.get("clock") or {}).get("coarse"):
+        L.append(f"The time column of {len(x['clock']['coarse'])} episode(s) was stored with too few digits: it can't show the rate, or a gap.")
     if x["absent"]:
         L.append(f"{len(x['absent'])} of the {x['listed']} episodes in the dataset's list aren't here. Were only some of its files downloaded?")
     elif x["listed"] and x["stated"] is not None and x["stated"] != x["listed"]:

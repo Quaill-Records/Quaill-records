@@ -15,7 +15,7 @@ def generate_launch_description():
         [
             DeclareLaunchArgument("config", default_value=default),
             Node(package="quaill_recorder", executable="control_mode", name="quaill_control_mode", parameters=[config], output="screen"),
-            Node(package="quaill_recorder", executable="sources", name="quaill_sources", output="screen"),
+            Node(package="quaill_recorder", executable="sources", name="quaill_sources", parameters=[config], output="screen"),
             Node(package="quaill_recorder", executable="chain", name="quaill_chain", parameters=[config], output="screen"),
         ]
     )

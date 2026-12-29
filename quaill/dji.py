@@ -9,7 +9,7 @@ import struct
 
 from .checks.closed_dji import rounds_missing
 from .findings import fmt_dur, fmt_rel
-from .flight import HOLE, PAUSE, REACHED, STEP, NotReadable, _both, _size, drift_head, drift_row, whose
+from .flight import HOLE, MOST_CHANGES, PAUSE, REACHED, STEP, NotReadable, _both, _size, drift_head, drift_row, too_restless, whose
 from .plain import merged, without
 
 OSD, RC, CUSTOM, TIP, WARN, SERIOUS, APP_STICK, VIRTUAL = 1, 4, 5, 9, 10, 24, 29, 33
@@ -109,12 +109,12 @@ def read_dji(data: bytes, want=(OSD, RC, CUSTOM, *TEXT, APP_STICK, VIRTUAL)) -> 
             return n
         return next((n + more for more in (256, 512, 768) if sound(kind, p + 2, n + more)), None)
 
-    records, damaged, p = [], 0, begin
+    records, damaged, p, last = [], 0, begin, data.rfind(b"\xff\xd9", begin, end)
     while p < end:
         n = length_at(p)
         if n is None:
             if data[p : p + 3] == b"\xff\xd8\xff" or data[p : p + 5] == b"\x39\x30\xff\xd8\xff":  # a photo between the records
-                q = data.find(b"\xff\xd9", p, end)
+                q = data.find(b"\xff\xd9", p, end) if p <= last else -1  # no end of a photo behind here: not searched for again and again
                 if q >= 0:
                     p = q + 2
                     continue
@@ -246,6 +246,8 @@ def check_dji(path: str, data: bytes) -> dict:
         return {**out, "error": str(e)}
     osd, sticks = f["osd"], f["sticks"]
     jumps = rounds_missing(f["rounds"])
+    if sum(p[1] != q[1] for p, q in zip(osd, osd[1:])) > MOST_CHANGES:
+        return {**out, "error": too_restless(sum(p[1] != q[1] for p, q in zip(osd, osd[1:])))}
     if len(osd) < 2 or osd[-1][0] <= osd[0][0]:
         return {**out, "error": "the drone's mode is not in this log, so it can't show who was in control"}
     start, end = osd[0][0], osd[-1][0]
@@ -300,6 +302,7 @@ def check_dji(path: str, data: bytes) -> dict:
     if broken:
         belied = []
 
+    by_app = not sticks and any(k in (APP_STICK, VIRTUAL) for k, _ in u["records"])
     drifted = [] if any(k in (APP_STICK, VIRTUAL) for k, _ in u["records"]) else [(a, b, title(n), fast) for a, b, n, fast in coasted(osd, sticks)]  # flown from a phone, the remote's sticks say nothing
     axes = [[(t, v[i]) for t, *v in sticks] for i in (0, 1, 3)]
     moved = [[s[i - 1][0], s[i][0]] for s in axes for i in range(1, len(s)) if s[i][0] - s[i - 1][0] <= PAUSE and abs(s[i][1] - s[i - 1][1]) > STEP and max(abs(s[i][1]), abs(s[i - 1][1])) > REACHED]
@@ -319,7 +322,7 @@ def check_dji(path: str, data: bytes) -> dict:
     elif O >= max(P, A):
         head, sub = f"An app was in control for {fmt_dur(O)} {of}", "It sent the stick positions. This log can't say whether a person was behind them."
     elif P >= A:
-        head, sub = f"A person was in control for {fmt_dur(P)} {of}", "That is the time in modes that a person flies in, hands on the stick or not."
+        head, sub = f"A person was in control for {fmt_dur(P)} {of}", "That is the time in modes that a person flies in, hands on the stick or not." + (" No remote's sticks are in this log, only the app's: a person's fingers on the screen, or a program that sends stick positions. The log can't tell which." if by_app else "")
     else:
         head, sub = f"The drone flew by itself for {fmt_dur(A)} {of}", f"A person was in control for {fmt_dur(P)}." if P else "No person took over."
     before = f"{head}. {sub}"

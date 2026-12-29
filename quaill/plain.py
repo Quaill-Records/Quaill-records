@@ -34,10 +34,15 @@ def merged(stretches) -> list[list[int]]:
 
 def without(cuts, taken) -> list[list[int]]:
     """cuts, minus the time in taken"""
-    out = []
+    out, gone, i = [], merged(taken), 0
     for a, b in merged(cuts):
-        for x, y in merged(taken):
-            if a < y and x < b:
+        while i < len(gone) and gone[i][1] <= a:  # both are in order: what ended before this stretch ended before the next, too
+            i += 1
+        for k in range(i, len(gone)):
+            x, y = gone[k]
+            if x >= b:
+                break
+            if a < y:
                 if a < x:
                     out.append([a, x])
                 a = max(a, y)

@@ -25,10 +25,12 @@ import os
 import signal
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
@@ -44,6 +46,9 @@ SESSION_TOPIC = "/quaill/session"
 CONTROL_TOPIC = "/quaill/control_mode"
 SOURCES_TOPIC = "/quaill/sources"  # which programs are connected to the command topics (sources_node.py)
 NEVER_CHAIN = {CHAIN_TOPIC, "/rosout", "/parameter_events"}
+LINK_TYPE = "quaill_msgs/msg/ChainLink"  # never chained, whatever the topic is called: a link about a link would never end
+RECEIPTS_WAITING = 6  # requests to the timestamp authority that may be open at once
+RECEIPT_WAIT_S = 12.0  # how long shutdown waits for the last ones, after everything else is written
 MARKER_WAIT_S = 2.0  # how long shutdown waits for its own CLEAN_SHUTDOWN to come back; launch sends SIGTERM after 5 s
 
 
@@ -66,7 +71,7 @@ class ChainNode(Node):
         self.declare_parameter("key_path", "")  # PEM private key (Ed25519 or P-256); default <state_dir>/device.key.pem, generated on first run
         self.declare_parameter("key_type", "ed25519")  # type of a key generated on first run: ed25519 or p256; an existing key file keeps its own type
 
-        self.topics = list(self.get_parameter("topics").value)
+        self.topics = list(dict.fromkeys(self.resolve_topic_name(t) for t in self.get_parameter("topics").value if t))  # "cmd_vel" and remapped names become the names that ROS lists
         if self.get_parameter("chain_quaill_topics").value:
             for t in (CONTROL_TOPIC, SESSION_TOPIC, SOURCES_TOPIC):
                 if t not in self.topics:
@@ -77,6 +82,8 @@ class ChainNode(Node):
         self.state_path = self.state_dir / "session.json"
         self.software_version = str(self.get_parameter("software_version").value)
         self.session_id = str(self.get_parameter("session_id").value) or f"s-{uuid.uuid4().hex[:8]}"
+        if (self.state_dir / f"witness-{self.session_id}.json").exists() or self._last_session().startswith(self.session_id):
+            self.session_id += f"-{uuid.uuid4().hex[:8]}"  # a name from the settings, used before: the links begin at 1 again, and under the same name that reads as a broken chain
         self.witness_path = self.state_dir / f"witness-{self.session_id}.json"  # one file per session; point the checker at the directory
         self.tsa_url = str(self.get_parameter("tsa_url").value)
 
@@ -85,6 +92,10 @@ class ChainNode(Node):
         self.head_recv = 0
         self.witness_entries: list[dict] = []
         self.subscribed: dict[str, object] = {}
+        self.asked: dict[str, tuple] = {}  # topic -> (message type, what we asked its publishers for)
+        self.looks = 0
+        self.receipts: list = []  # (witness entry, request to the timestamp authority that is still open)
+        self.asker = ThreadPoolExecutor(max_workers=1) if self.tsa_url else None  # a slow authority must not hold up the chain
         self.key = None
         self.key_type = ""
         self.key_id = ""
@@ -99,9 +110,13 @@ class ChainNode(Node):
         self.pub_chain = self.create_publisher(ChainLink, CHAIN_TOPIC, reliable)
         self.pub_session = self.create_publisher(SessionEvent, SESSION_TOPIC, latched)
 
+        self.simulated = bool(self.get_parameter("use_sim_time").value)
+        if self.simulated:
+            self.get_logger().warning("use_sim_time is on, so the links carry simulated time. Record with `ros2 bag record --use-sim-time` too, or the checker will find that the times in the bag were moved")
         self._start_session()
-        self.create_timer(2.0, self._discover_and_subscribe)
-        self.create_timer(float(self.get_parameter("witness_every_s").value), self._witness_tick)
+        steady = Clock(clock_type=ClockType.STEADY_TIME)  # looking for topics and saving heads goes on when a simulation is paused or not running yet
+        self.create_timer(2.0, self._discover_and_subscribe, clock=steady)
+        self.create_timer(float(self.get_parameter("witness_every_s").value), self._witness_tick, clock=steady)
         self._discover_and_subscribe()
         self.get_logger().info(f"quaill_chain session {self.session_id}; chaining {self.topics}{' + discovered topics' if self.discover else ''}")
 
@@ -132,7 +147,8 @@ class ChainNode(Node):
             return
         if not p.is_file():
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            with open(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:  # nobody else on this computer may read it
+                f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
             self.get_logger().warning(f"generated a new device key at {p}; back it up and keep it off the log host")
         if isinstance(key, Ed25519PrivateKey):
             self.key_type = "ed25519"
@@ -174,6 +190,12 @@ class ChainNode(Node):
     def _publish_session(self, event: str, prev_session_id: str = "", note: str = "") -> None:
         self.pub_session.publish(self._session_msg(event, prev_session_id, note))
 
+    def _last_session(self) -> str:
+        try:
+            return str(json.loads(self.state_path.read_text()).get("session_id", ""))
+        except (OSError, ValueError, AttributeError):
+            return ""
+
     def _start_session(self) -> None:
         prev = None
         if self.state_path.is_file():
@@ -181,6 +203,8 @@ class ChainNode(Node):
                 prev = json.loads(self.state_path.read_text())
             except Exception:
                 prev = None
+            if not isinstance(prev, dict):  # a power cut can leave this file empty: that is no clean end either
+                prev = {"clean_end": False}
         if prev and not prev.get("clean_end"):
             self._publish_session("CRASH_NOTE", prev_session_id=prev.get("session_id", ""), note=f"previous session ended unexpectedly; last chain seq {prev.get('seq', '?')} at {prev.get('updated', '?')}")
             self.get_logger().warning(f"previous session {prev.get('session_id')} did not end cleanly; CRASH_NOTE published")
@@ -188,9 +212,16 @@ class ChainNode(Node):
         self._write_state(clean_end=False)
 
     def _write_state(self, clean_end: bool) -> None:
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"session_id": self.session_id, "seq": self.seq, "head": self.prev, "updated": _iso(time.time_ns()), "clean_end": clean_end}))
-        os.replace(tmp, self.state_path)
+        self._save(self.state_path, json.dumps({"session_id": self.session_id, "seq": self.seq, "head": self.prev, "updated": _iso(time.time_ns()), "clean_end": clean_end}))
+
+    def _save(self, path: Path, text: str) -> None:
+        """a full disk must not end the chain: the links go into the bag, not into this file"""
+        tmp = path.with_suffix(".tmp")
+        try:
+            tmp.write_text(text)
+            os.replace(tmp, path)
+        except OSError as e:
+            self.get_logger().error(f"cannot write {path}: {e}")
 
     def shutdown_clean(self) -> None:
         # Spin has stopped, so keep spinning until our own subscription hands back this marker and chains it: the
@@ -207,6 +238,13 @@ class ChainNode(Node):
         self._witness_tick(final=True)
         self._write_state(clean_end=True)
         time.sleep(0.3)  # let the publisher flush before the process exits
+        if self.asker is not None:  # last, because launch kills a node that takes longer than 10 s. A receipt that is lost here can be had later: quaill stamp
+            deadline = time.monotonic() + RECEIPT_WAIT_S
+            while not all(f.done() for _, f in self.receipts) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if self._take_receipts():
+                self._save_witness()
+            self.asker.shutdown(wait=False, cancel_futures=True)
 
     # ---- subscriptions ----
     def _qos_for(self, topic: str) -> QoSProfile:
@@ -221,15 +259,23 @@ class ChainNode(Node):
         return QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=100, reliability=reliability, durability=durability)
 
     def _discover_and_subscribe(self) -> None:
+        if self.simulated and self.get_clock().now().nanoseconds == 0:  # /clock hasn't come yet: a link made now would say 1970
+            return
         available = dict(self.get_topic_names_and_types())
+        self.looks += 1
         wanted = set(self.topics)
-        if self.discover:
-            wanted |= set(available) - NEVER_CHAIN
+        if self.discover:  # hidden topics (a part of the name begins with _) are left out, as `ros2 bag record` leaves them out
+            wanted |= {t for t in available if t not in NEVER_CHAIN and "/_" not in t}
+        if self.looks == 6 and (absent := sorted(t for t in self.topics if t not in available and not t.startswith("/quaill/"))):
+            self.get_logger().warning(f"nobody has published or listened to {', '.join(absent)} so far, so nothing on it is chained. Is the name right? It is chained as soon as it appears")
         for topic in sorted(wanted):
-            if topic in self.subscribed or topic in NEVER_CHAIN or topic not in available:
+            if topic in NEVER_CHAIN or topic not in available:
+                continue
+            if topic in self.subscribed:
+                self._loosen(topic)
                 continue
             types = available[topic]
-            if not types:
+            if not types or types[0] == LINK_TYPE:
                 continue
             try:
                 msg_type = get_message(types[0])
@@ -237,8 +283,28 @@ class ChainNode(Node):
                 self.get_logger().warning(f"cannot subscribe to {topic} ({types[0]}): {e}")
                 self.subscribed[topic] = None
                 continue
-            self.subscribed[topic] = self.create_subscription(msg_type, topic, lambda data, t=topic: self._on_raw(t, data), self._qos_for(topic), raw=True)
+            self._listen(topic, msg_type, self._qos_for(topic))
             self.get_logger().info(f"chaining {topic} ({types[0]})")
+
+    def _listen(self, topic: str, msg_type, qos: QoSProfile) -> None:
+        self.asked[topic] = (msg_type, qos)
+        self.subscribed[topic] = self.create_subscription(msg_type, topic, lambda data, t=topic: self._on_raw(t, data), qos, raw=True)
+
+    def _loosen(self, topic: str) -> None:
+        """A publisher that came after us may offer less than we asked for (best effort, not latched). ROS then delivers nothing
+        from it, while the bag has it, so ask for less."""
+        if topic not in self.asked:
+            return
+        msg_type, had = self.asked[topic]
+        now = self._qos_for(topic)
+        strict = had.reliability == ReliabilityPolicy.RELIABLE and now.reliability == ReliabilityPolicy.BEST_EFFORT
+        latched = had.durability == DurabilityPolicy.TRANSIENT_LOCAL and now.durability == DurabilityPolicy.VOLATILE
+        if not (strict or latched):
+            return
+        qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=100, reliability=now.reliability, durability=DurabilityPolicy.VOLATILE)  # not latched again: those messages have their links
+        self.destroy_subscription(self.subscribed[topic])
+        self._listen(topic, msg_type, qos)
+        self.get_logger().info(f"listening to {topic} again, because a new publisher offers less than the ones before")
 
     def _on_raw(self, topic: str, data: bytes) -> None:
         if self._closing:
@@ -271,14 +337,32 @@ class ChainNode(Node):
     def _witness_tick(self, final: bool = False) -> None:
         if self.seq == 0:
             return
+        came = self._take_receipts()
         if self.witness_entries and self.witness_entries[-1]["seq"] == self.seq and not final:
+            if came:
+                self._save_witness()
             return
         entry = {"session_id": self.session_id, "seq": self.seq, "link": self.prev, "recv_time": self.head_recv, "key_id": self.key_id, "witnessed_at": _iso(time.time_ns())}
-        if self.tsa_url:
-            entry["rfc3161"] = self._timestamp(self.prev)
+        if self.asker is not None:
+            if len(self.receipts) < RECEIPTS_WAITING:
+                self.receipts.append((entry, self.asker.submit(self._timestamp, self.prev)))
+            else:
+                entry["rfc3161"] = {"tsa": self.tsa_url, "error": "not asked for, because earlier requests are still open (quaill stamp asks later)"}
         self.witness_entries.append(entry)
-        tmp = self.witness_path.with_suffix(".tmp")
-        tmp.write_text(
+        self._save_witness()
+        self._write_state(clean_end=False)
+
+    def _take_receipts(self) -> bool:
+        """puts the answers that have come into their entries"""
+        done = [(e, f) for e, f in self.receipts if f.done()]
+        self.receipts = [(e, f) for e, f in self.receipts if not f.done()]
+        for entry, f in done:
+            entry["rfc3161"] = f.result()
+        return bool(done)
+
+    def _save_witness(self) -> None:
+        self._save(
+            self.witness_path,
             json.dumps(
                 {
                     "type": "quaill-recorder-witness",
@@ -289,10 +373,8 @@ class ChainNode(Node):
                     "entries": self.witness_entries,
                 },
                 indent=1,
-            )
+            ),
         )
-        os.replace(tmp, self.witness_path)
-        self._write_state(clean_end=False)
 
     def _timestamp(self, link_hex: str) -> dict:
         """Optional RFC 3161 receipt for the chain head. Needs `pip install rfc3161ng`."""
@@ -317,14 +399,19 @@ def main(args=None) -> None:
     node = ChainNode()
     executor = SingleThreadedExecutor()
     executor.add_node(node)
+    broke = False
     try:
         while rclpy.ok() and not stop:
             executor.spin_once(timeout_sec=0.1)
     except ExternalShutdownException:
         pass
+    except BaseException:  # a fault in here is a crash: no CLEAN_SHUTDOWN, and the state file stays as it is, so the next start says CRASH_NOTE
+        broke = True
+        raise
     finally:
         try:
-            node.shutdown_clean()
+            if not broke:
+                node.shutdown_clean()
         finally:
             executor.shutdown()
             node.destroy_node()

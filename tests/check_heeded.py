@@ -100,6 +100,26 @@ with tempfile.TemporaryDirectory() as folder:
         r = write(drive(4, [(40, 100)], through=[(39, 101)], smooth=smooth))
         check(f"a real driver is still found{', smoothed on the way to the motors' if smooth else ''}", said(r) == NO, log_fits(r, "autonomous"))
 
+    # the planner's numbers are smoothed on the way too, so the motors repeat nobody to the digit
+    few = lambda s: [(20 + 7 * s, 23 + 7 * s), (95, 101)][: 1 + s % 2]
+    got = [write(drive(s, few(s), smooth=x)) for s in range(4) for x in (0.6, 0.8, 0.95)]
+    check("the planner is smoothed on the way and the robot ignores the stick: nobody is accused by a likeness of a few seconds", all(said(r) == "THE LOG CAN'T TELL" and not r.control.driven for r in got), [log_fits(r, "autonomous")[0] for r in got])
+    got = [write(drive(s, few(s), through=few(s), smooth=x)) for s in range(4) for x in (0.6, 0.8)]
+    check("the same robot really driven: found in most, and never cleared", sum(said(r) == NO for r in got) >= 5 and all(said(r) in (NO, "THE LOG CAN'T TELL") for r in got), [log_fits(r, "autonomous")[0] for r in got])
+
+    # reports that say software all along
+    soft = [(float(t), "/quaill/control_mode", "Mode", 1) for t in range(181)]
+    one = [(60, 66), (100, 104)]
+    r = write(drive(3, one, through=one) + soft)
+    check("a short drive isn't drowned by a topic that says stop for the rest of the day", r.exit_code == 1 and any(f.code == "CONTROL_INCONSISTENT" for f in r.findings), [f.code for f in r.findings])
+    r = write(drive(3, one) + soft)
+    check("the same pushes, ignored by the robot: no accusation, and it is said", r.exit_code == 0 and any(f.code == "DRIVER_UNCLEAR" for f in r.findings), [f.code for f in r.findings])
+    pad = lambda rows: [(t, {"/joy": "/pad/state"}.get(k, k), *x) for t, k, *x in rows if k in ("/joy", "/cmd_vel")]
+    r = write(pad(drive(3, one, smooth=0.97)) + soft)
+    check("a stick was moved and nothing shows what it did: the reports alone don't settle it", said(r) == "THE LOG CAN'T TELL" and "couldn't" not in render_drove(r), log_fits(r, "autonomous"))
+    r = write(pad(drive(3, [])) + soft)
+    check("a stick that nobody touched raises no doubt", not r.control.doubts and said(r) == "NOTHING IN THE LOG IS AGAINST THAT", log_fits(r, "autonomous"))
+
     def trigger(seed):
         r, g, goal, rows = random.Random(seed), 0.0, 1.0, []
         for k in range(180 * HZ):

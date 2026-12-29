@@ -121,5 +121,10 @@ check("an episode from an arm calibrated half a percent differently", d and d["o
 d = sorted_out([*arm[:-1], runs[-1]])
 check("an episode that no sensor read", d and d["none"] == [len(arm) - 1] and not d["other"], d)
 check("without steps anywhere, no answer", sorted_out(runs) is None, sorted_out(runs))
+short = [[p for i, p in enumerate(v) if i % 17 != 9] for v in runs]
+ask = lambda eps: missing_time([p for v in eps for p in v], [k for k, v in enumerate(eps) for _ in v])
+a, b = ask(short), ask([[()] + short[0][1:], short[1][:60] + [()] + short[1][61:], *short[2:]])
+near = lambda x, y: len(set(x) & set(y)) >= 0.8 * len(x)
+check("a reading that wasn't a number, in the first frame or later, hides nothing, and the frames keep their numbers", a["answer"] == b["answer"] == "missing" and b["of"] == a["of"] and near(a["episodes"][1], b["episodes"][1]) and max(b["episodes"][1]) > 100, (a["answer"], b["answer"], a["episodes"].get(1), b["episodes"].get(1)))
 print("\ngaps ok" if not bad else f"\n{bad} FAILED")
 sys.exit(bool(bad))

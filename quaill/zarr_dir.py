@@ -191,6 +191,8 @@ class Zip:
             name = i.filename.replace("\\", "/").strip("/")
             if not i.is_dir():
                 self.info[name] = i
+            if name.count("/") > 2 * DEEPEST + 8:  # nothing is looked for that deep, and each folder above it would take memory
+                continue
             group, _, last = name.rpartition("/")
             if last in (".zarray", ".zgroup", "zarr.json"):  # only these say that something is there; chunks can be a million
                 while group:
@@ -317,7 +319,7 @@ class Array:
         n, wide = self.shape[0], self.shape[1] if len(self.shape) == 2 else 1
         tall, across = self.chunks[0], self.chunks[1] if len(self.chunks) == 2 else 1
         size = TYPES[self.type][1]
-        if max(n * wide, tall * across) > MOST_VALUES or n * wide * size > MOST_BYTES or tall * across * size > MOST_BYTES or -(-n // tall) * -(-wide // across) > MOST_CHUNKS:
+        if max(n * wide, tall * across) > MOST_VALUES or n * wide * size > MOST_BYTES or tall * across * size * (-(-n // tall) * -(-wide // across)) > max(2 * MOST_BYTES, 2 * n * wide * size) or tall * across * size > MOST_BYTES or -(-n // tall) * -(-wide // across) > MOST_CHUNKS:
             raise Unreadable(f"{self.path}: too big")
         if self.shard:
             parts = [self._shard(c, (n, wide)) for c in self._grid(n, wide, tall, across)]

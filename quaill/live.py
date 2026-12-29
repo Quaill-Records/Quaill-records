@@ -18,9 +18,9 @@ import bisect
 from collections import deque
 from dataclasses import dataclass
 
-from .checks.heeded import _instead, alike, heeded, known, only_speed
+from .checks.heeded import _instead, alike, goes_with, heeded, known, only_speed
 from .checks.stick import _axes, follow_stick, stick_timed
-from .checks.stickfed import _off_rest, _pure, fed, fed_stretches
+from .checks.stickfed import MIN_TAP, _off_rest, _pure, fed, fed_stretches
 from .checks.stickgrid import ONE_GRID, grid_stretches
 from .checks.stickpush import pushed as push_rule
 from .checks.trace import Trace, _matches, command_vector, may_be_command, trace_vectors
@@ -32,6 +32,7 @@ MIN_USUAL = 100  # commands before a topic counts as the usual one
 STEPS_WHY = "its speeds are evenly spaced like the positions of a gamepad's stick: probably a person with a stick this watcher cannot see"
 COMPARE_NS = 10 * NS  # what the motors were sent is held against the stick's commands over at least this long
 QUIET_NS = 5 * NS  # taps closer together than this are one alert
+CLOCK_BACK_NS = NS // 2  # a clock that steps back further than this was set: what was seen before can't be placed any more
 
 
 @dataclass
@@ -63,10 +64,25 @@ class LiveWatch:
         self.stepped: set[str] = set()  # topics whose numbers sit on the steps of a stick, no joystick seen for them
         self.learned = self.pushed = -(1 << 62)  # last full look; last time a stick was off its rest position
         self.told: dict[str, list[list[int]]] = {}  # joystick topic -> stretches already reported
+        self.newest = -(1 << 62)
+
+    def _clock(self, t: int) -> int:
+        """t, never earlier than what came before. A clock that was set back (a robot that gets the time from the network) starts the watch anew:
+        only what was learned and who was last reported in control are kept"""
+        if t < self.newest - CLOCK_BACK_NS:
+            self.sticks.clear()
+            self.commands.clear()
+            self.told.clear()
+            self.modes = deque([(t, self.modes[-1][1])] if self.modes else [])
+            self.learned = self.pushed = -(1 << 62)
+            self.newest = t
+        self.newest = max(self.newest, t)
+        return self.newest
 
     def add(self, t: int, topic: str, encoding: str, type_name: str | None, data: bytes, schema_encoding: str | None = None, schema_data: bytes | None = None) -> None:
         if topic != CONTROL_TOPIC and (topic.startswith("/quaill/") or not (may_be_command(encoding, type_name, data) or (type_name or "").rsplit("/", 1)[-1] == "Joy")):
             return
+        t = self._clock(t)
         m = Msg(topic=topic, log_time=t, publish_time=t, sequence=0, hash="", data=data, encoding=encoding, schema_name=type_name, schema_encoding=schema_encoding, schema_data=schema_data)
         if topic == CONTROL_TOPIC:
             b = m.body()
@@ -111,6 +127,7 @@ class LiveWatch:
         return out
 
     def look(self, now: int) -> list[Alert]:
+        now = self._clock(now)
         for q in (*self.sticks.values(), *self.commands.values()):
             while q and q[0][0] < now - self.keep:
                 q.popleft()
@@ -155,7 +172,7 @@ class LiveWatch:
                 if same:
                     same[0], same[1] = min(same[0], a), max(same[1], b)
                 else:
-                    kind, why = ("stick", why) if topic.startswith("steps ") else self._heeded(topic, cmd, a, b, why)
+                    kind, why = ("stick", why) if topic.startswith("steps ") else self._heeded(topic, cmd, a, b, why, now)
                     if not kind:
                         continue
                     told.append([a, b])
@@ -172,12 +189,13 @@ class LiveWatch:
                 out.append(Alert(now, a, b, "", src, f"{self.sink} follows {src} instead of {self.usual}, which it mostly follows: a person or another program took over", "source"))
         return out
 
-    def _heeded(self, topic: str, cmd: str, a: int, b: int, why: str) -> tuple[str, str]:
+    def _heeded(self, topic: str, cmd: str, a: int, b: int, why: str, now: int) -> tuple[str, str]:
         """(kind of alert, why), or ("", "") when the motors are known to have followed something else: then nobody was driving with that stick"""
         first = min((q[0][0] for q in self.commands.values() if q), default=b)
-        if b - first < COMPARE_NS // 2 and len(self.commands) > 1:
-            return "", ""  # too early to say what the motors follow; the next full look comes back to it
-        a = min(a, b - COMPARE_NS)  # a short push has no shape of its own to compare
+        if now - first < COMPARE_NS // 2 and len(self.commands) > 1:
+            self.pushed = max(self.pushed, now)  # too early to say what the motors follow; the next full look comes back to it
+            return "", ""
+        began, a = a, min(a, b - COMPARE_NS)  # a short push has no shape of its own to compare
         near = {}
         for k, q in self.commands.items():
             rows = []
@@ -192,9 +210,12 @@ class LiveWatch:
         if known(tr) and tr.sink:
             # the motors repeated another topic. That can still be this stick, smoothed on the way, but ten seconds of two drives agree by
             # chance now and then, so here both axes have to go together closely. What is passed over, the finished log's check still sees
-            if _instead(tr, cmd, a, b) and alike(tr.all.get(cmd, []), tr.all[tr.sink], [(a, b)], True) < 0.9:
-                return "", ""
-            loose = []
+            other, loose = _instead(tr, cmd, a, b), []
+            if other and not _passed_on(tr, cmd, began, b) and alike(tr.all.get(cmd, []), tr.all[tr.sink], [(a, b)], True) < 0.9:
+                if other != tr.sink:
+                    return "", ""
+                if not goes_with(tr, cmd, tr.all[tr.sink], [(began, b)]):  # its numbers are nobody's: smoothed on the way
+                    return "unclear", f"{why}. But the commands on {other}, which the motors seem to follow, don't go with them: the robot may have ignored the stick, or changed its commands much on the way"
         else:
             _, loose = heeded(tr, cmd, [(a, b)])
         if loose:
@@ -269,6 +290,14 @@ class LiveWatch:
             if cmd not in owned and steps[3:] != ONE_GRID:  # evenly spaced through both directions: a policy that picks from a list looks the same
                 self.stepped.add(cmd)
                 found.setdefault("steps " + cmd, []).extend((a, b, cmd, STEPS_WHY) for a, b, _ in cuts)
+
+
+def _passed_on(tr: Trace, cmd: str, a: int, b: int) -> bool:
+    """in a push too short to weigh much in ten seconds: did the motors get this topic's numbers, and nobody else's?"""
+    sent = [t for t in tr.moving if a <= t <= b]
+    others = {t for k, h in tr.hits.items() if k != cmd for t, _ in h}
+    mine = sum(a <= t <= b and t not in others for t, _ in tr.hits.get(cmd, ()))
+    return mine >= max(MIN_TAP, len(sent) / 2)
 
 
 def moving(cmds):

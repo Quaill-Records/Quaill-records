@@ -39,6 +39,26 @@ def _fits(values, step) -> float | None:
     return math.hypot(sum(map(math.cos, turn)), sum(map(math.sin, turn))) / len(near)
 
 
+def other_unit(rows, episodes) -> dict[int, str]:
+    """{episode: what}: a few episodes in radians among episodes in degrees, or the other way round. All joints have to be about 57 times too small, or too large"""
+    far: dict = {}
+    for r, e in zip(rows, episodes):
+        if r:
+            f = far.setdefault(e, [0.0] * len(r))
+            if len(f) == len(r):
+                for j, x in enumerate(r):
+                    if abs(x) > f[j]: f[j] = abs(x)
+    if len(far) < 5 or len({len(f) for f in far.values()}) > 1: return {}
+    usual, turn, out = [sorted(c)[len(far) // 2] for c in zip(*far.values())], 180 / math.pi, {}
+    for e, f in far.items():
+        for by, what in ((turn, "smaller"), (1 / turn, "larger")):
+            judged = [x * by / u for x, u in zip(f, usual) if u > (10 if by > 1 else 0.17)]
+            small = f if by > 1 else usual
+            if len(judged) >= 4 and max(small) < 2 * math.pi + 0.1 and sum(1 / 4 < r < 4 for r in judged) >= 0.8 * len(judged) and all(r * turn < turn * 8 for r in judged):
+                out[e] = f"its numbers are about 57 times {what} than in the other episodes, as " + ("radians are among degrees" if by > 1 else "degrees are among radians")
+    return out if len(out) <= 0.4 * len(far) else {}
+
+
 def mixed(states, episodes, within=0.002) -> dict | None:
     """{"other": episodes on other steps than most, "none": episodes that move a lot and lie on no steps while most do, "read", "of"} or None"""
     by = {}

@@ -6,8 +6,8 @@
 # Not a physical robot.
 #
 # Needs a sourced ROS 2 Jazzy environment with ros2_ws built, and the checker as `quaill` on PATH
-# (or QUAILL_BIN=/path/to/quaill). The sidecar keeps its state in ~/.quaill (QUAILL_STATE_DIR to change);
-# this script wipes it before each run.
+# (or QUAILL_BIN=/path/to/quaill). The sidecar keeps its state in a temporary folder here, which is wiped before
+# each run. A real robot's ~/.quaill, with its device key, is never touched. Not for a computer on which the recorder is in use.
 #
 #   bash ros2_ws/record_runs.sh [OUT_DIR]        default ./ros2-runs
 #
@@ -29,16 +29,19 @@
 set -uo pipefail
 
 OUT="$(realpath -m "${1:-$PWD/ros2-runs}")"
-STATE="${QUAILL_STATE_DIR:-$HOME/.quaill}"
+SCRATCH="$(mktemp -d)" || exit 1
+trap 'rm -rf "$SCRATCH"' EXIT
+STATE="$SCRATCH/state"  # not in OUT: it holds a private key, and OUT gets passed around
 QUAILL="${QUAILL_BIN:-quaill}"
 ROBOT_TOPICS="/cmd_vel /odom /auto/cmd_vel /teleop/cmd_vel"
 QUAILL_TOPICS="/quaill/control_mode /quaill/session /quaill/sources /quaill/chain"
 CONFIG="$(ros2 pkg prefix quaill_recorder)/share/quaill_recorder/config/default.yaml"
 export PYTHONUNBUFFERED=1 RCUTILS_LOGGING_BUFFERED_STREAM=0 RCUTILS_COLORIZED_OUTPUT=0
 mkdir -p "$OUT/logs" "$OUT/reports"
+sed -e "s|state_dir: \"[^\"]*\"|state_dir: \"$STATE\"|" -e "s|tsa_url: \"\"|tsa_url: \"${QUAILL_TSA_URL:-}\"|" "$CONFIG" >"$OUT/recorder.yaml"
+CONFIG="$OUT/recorder.yaml"
+grep -qF "state_dir: \"$STATE\"" "$CONFIG" || { echo "!! could not point the recorder at $STATE, so nothing was started" >&2; exit 1; }
 if [ -n "${QUAILL_TSA_URL:-}" ]; then  # real RFC 3161 receipts on every witness head; needs rfc3161ng on the ROS python3
-  sed "s|tsa_url: \"\"|tsa_url: \"$QUAILL_TSA_URL\"|" "$CONFIG" >"$OUT/recorder.yaml"
-  CONFIG="$OUT/recorder.yaml"
   python3 -c "import rfc3161ng" 2>/dev/null || echo "!! QUAILL_TSA_URL is set but the ROS python3 cannot import rfc3161ng; receipts will carry an error" >&2
 fi
 
@@ -47,7 +50,9 @@ say() { printf '\n== %s  (%s)\n' "$1" "$(date -u +%H:%M:%S)"; }
 # Every background process gets its own process group (setsid) so a "power cut" can take it and its children.
 # A script's background jobs start with SIGINT ignored; env --default-signal=INT restores it so `stop` acts like Ctrl+C.
 bg() { local name=$1; shift; setsid env --default-signal=INT "$@" >"$OUT/logs/$name.log" 2>&1 & echo $!; }
-alive() { kill -0 "$1" 2>/dev/null; }
+alive() { # a program that has ended but whose parent never asked for the result (in a container without an init) counts as gone
+  kill -0 "$1" 2>/dev/null && [ "$(sed 's/.*) //; s/ .*//' "/proc/$1/stat" 2>/dev/null)" != Z ]
+}
 wait_log() { # file pattern seconds
   local i; for ((i = 0; i < $3 * 2; i++)); do grep -q -- "$2" "$1" 2>/dev/null && return 0; sleep 0.5; done
   echo "!! timed out after $3 s waiting for '$2' in $1" >&2; tail -n 20 "$1" >&2; return 1
@@ -94,7 +99,11 @@ check() { # name profile: reports/<name>.<profile>.txt and .json
   echo "exit $?" >>"$base.txt"
   echo "-- $name against $profile:"; sed -n '1,14p' "$base.txt"; tail -n 1 "$base.txt"
 }
-kill_strays() { pkill -9 -f "lib/quaill_demo_robot/|lib/quaill_recorder/|ros2 bag record" 2>/dev/null; true; }
+kill_strays() { pkill -9 -f "lib/quaill_demo_robot/|lib/quaill_recorder/|ros2 bag record -s mcap -o $OUT/" 2>/dev/null; true; }
+
+if pgrep -f "lib/quaill_demo_robot/|lib/quaill_recorder/" >/dev/null; then  # they would mix with these runs, and be killed after each
+  echo "!! the Quaill Records recorder is already running on this computer. Stop it first; nothing was started" >&2; exit 1
+fi
 
 say "environment"
 python3 -c 'import rclpy; rclpy.init(); from rclpy.utilities import get_rmw_implementation_identifier as g; print(g())' | tee "$OUT/rmw.txt"
@@ -102,7 +111,6 @@ python3 -c 'import rclpy; rclpy.init(); from rclpy.utilities import get_rmw_impl
 ros2 pkg list | grep -E "^quaill_" | tee "$OUT/packages.txt"
 echo "state dir: $STATE"
 echo "${QUAILL_TSA_URL:-none}" | tee "$OUT/tsa.txt" | sed 's/^/timestamp authority: /'
-kill_strays
 
 say "run1: clean run, two scripted takeovers"
 rm -rf "$STATE"

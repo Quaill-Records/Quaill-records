@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 
 import rclpy
+from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
@@ -64,13 +66,21 @@ class ControlModeNode(Node):
 
             if topic == "/quaill/mode_source":
                 topic = "/api/operation_mode/state"
-            self.create_subscription(AwOpMode, topic, self._on_autoware_operation_mode, qos)
+            latched = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(AwOpMode, topic, self._on_autoware_operation_mode, latched)  # Autoware sends it on a change only: without this, a node that starts later doesn't know the mode
         else:
             self.create_subscription(String, topic, self._on_string, qos)
+        self.source_topic, self.heard = topic, False
         hz = float(self.get_parameter("heartbeat_hz").value)
-        self.create_timer(1.0 / hz if hz > 0 else 1.0, lambda: self._publish(None))
+        self.create_timer(1.0 / hz if hz > 0 else 1.0, self._beat, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self._publish("initial")
         self.get_logger().info(f"quaill_control_mode source={source} topic={topic} heartbeat={hz} Hz")
+
+    def _beat(self) -> None:
+        """The mode is said again. When its source has left, that is only the last word, and the report says so."""
+        there = self.count_publishers(self.source_topic) > 0
+        self.heard |= there
+        self._publish("repeated: nobody publishes the mode any more" if self.heard and not there else None)
 
     def _set(self, mode: int, operator_ref: str, reason: str) -> None:
         if mode in (4,) and not operator_ref:
@@ -84,18 +94,25 @@ class ControlModeNode(Node):
         text = msg.data.strip()
         try:
             d = json.loads(text)
-            if isinstance(d, dict):
-                mode = int(d.get("mode", self.mode)) if "mode" in d else NAME_TO_MODE.get(str(d.get("mode_name", "")).upper(), self.mode)
-                self._set(mode, str(d.get("operator_ref") or ""), str(d.get("reason") or ""))
-                return
-        except Exception:
-            pass
-        name, _, op = text.partition(":")
-        mode = NAME_TO_MODE.get(name.upper())
-        if mode is None:
-            self.get_logger().warning(f"unknown mode '{text}'")
+        except (ValueError, RecursionError):
+            d = None
+        if isinstance(d, dict):
+            op, reason = str(d.get("operator_ref") or ""), str(d.get("reason") or "")
+            if "mode" in d:
+                try:
+                    mode = int(d["mode"])
+                except (TypeError, ValueError, OverflowError):
+                    mode = None
+            else:
+                mode = NAME_TO_MODE.get(str(d["mode_name"]).upper()) if "mode_name" in d else self.mode
+        else:
+            name, _, op = text.partition(":")
+            mode, op, reason = NAME_TO_MODE.get(name.strip().upper()), op.strip(), ""
+        if mode not in MODE_NAMES:  # to go on saying AUTONOMOUS after a word nobody understood would be a claim
+            self.get_logger().warning(f"{text[:200]!r} names no mode that this node knows; reporting NO_COMMAND until one comes", throttle_duration_sec=10.0)
+            self._set(0, "", f"the mode source said {text[:80]!r}, which is no known mode, so who is in control isn't known")
             return
-        self._set(mode, op.strip(), "")
+        self._set(mode, op, reason)
 
     def _on_autoware(self, msg) -> None:
         self._set(int(msg.mode), self.default_operator if int(msg.mode) == 4 else "", "")
@@ -132,7 +149,7 @@ def main(args=None) -> None:
     node = ControlModeNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()

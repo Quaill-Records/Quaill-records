@@ -75,7 +75,8 @@ def read_as_commands(log, topics) -> None:
         rows = [m for m in log.messages if m.topic == topic]
         if not rows:
             c = candidates(log)
-            raise UnreadableLog(f"there is no topic {topic} in this log" + (f"; it has {', '.join(c)}" if c else ""))
+            has = sorted(log.topic_counts)
+            raise UnreadableLog(f"the log itself can be read, but there is no topic {topic} in this log" + (f"; it has {', '.join(c)}" if c else f"; its topics are {', '.join(has[:12])}{f' and {len(has) - 12} more' if len(has) > 12 else ''}" if has else ""))
         if rows[0].schema_name and rows[0].schema_name.rsplit("/", 1)[-1] in COMMAND_TYPES:
             continue  # read anyway
         if any(isinstance(b := m.body(), dict) and b.get("buttons") for m in rows if (m.schema_name or "").rsplit("/", 1)[-1].lower() == "joy"):

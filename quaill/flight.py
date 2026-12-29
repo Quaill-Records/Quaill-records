@@ -49,7 +49,10 @@ CLIMB = 0.5  # m/s the wrong way
 WRONG = 2_000_000  # us of it before it is said
 MOMENT = 300_000  # us: a mode asked for and not yet switched to is no refusal
 PUSHED = 500_000  # us: a shorter push may be a bump
+MOST_CHANGES = 5000  # of the mode, in one log; the most in a real one so far is far below a hundred
+AT_ONCE = 300  # records of the mode around one moment that are looked at; a real log has a few a second
 NEAR = 500_000  # us: how long the two records of the mode may differ around a change
+BY_LINK = " The stick's positions came over a data link, though: from a person's joystick or screen, or from a program. The log can't tell which."
 SIMULATED = ("Was it a real flight?", "No, simulated", "The log says that it was recorded in a simulator.")
 CORRECTS = 6.0  # degrees; the most that an honest PX4 flight was seen to correct its attitude by, without counting it, was 4.8
 CANT_SHOW = [
@@ -61,6 +64,10 @@ CANT_SHOW = [
 
 class NotReadable(ValueError):
     pass
+
+
+def too_restless(n: int) -> str:
+    return f"its mode changes {n:,} times, as in no real flight, so the log is damaged or was made up"
 
 
 def is_flight_log(path) -> bool:
@@ -120,6 +127,7 @@ def read_ulog(data: bytes, want: dict) -> dict:
     subs: dict = {}
     rows: dict = {}
     info: dict = {}
+    laid: dict = {}  # a topic can be announced any number of times
     drops, p, now, cut, lost = [], 16, begin, False, 0
     places: list[tuple[int, int, float]] = []
     counting = None
@@ -146,13 +154,13 @@ def read_ulog(data: bytes, want: dict) -> dict:
             elif kind == b"A":
                 name = data[q + 3 : p].decode("utf-8", "replace")
                 if name in want and data[q] == 0:
-                    have = {a: (struct.Struct("<" + c * (many or 1)), o, many) for a, c, many, o in _layout(name, formats)[0]}
+                    have = {a: (struct.Struct("<" + c * (many or 1)), o, many) for a, c, many, o in laid.get(name) or laid.setdefault(name, _layout(name, formats)[0])}
                     subs[struct.unpack_from("<H", data, q + 1)[0]] = ([have.get(f, (None, 0, 0)) for f in want[name]], rows.setdefault(name, []))
                     if name == "logger_status":
                         counting = rows[name]
             elif kind == b"F":
                 name, _, fields = data[q:p].decode("ascii", "replace").partition(":")
-                formats[name] = [x.strip() for x in fields.split(";") if x.strip()]
+                formats.setdefault(name, [x.strip() for x in fields.split(";") if x.strip()])
             elif kind == b"I":
                 key, value = data[q + 1 : q + 1 + data[q]].decode("ascii", "replace"), data[q + 1 + data[q] : p]
                 if key.startswith("char"):
@@ -388,7 +396,18 @@ def _passed_on(asked, a: int, b: int, up: bool) -> str:
 
 
 def _both(a, b) -> list[list[int]]:
-    return [[max(p, u), min(q, v)] for p, q in a for u, v in b if max(p, u) < min(q, v)]
+    if len(a) * len(b) < 10_000 or any(x[1] > y[0] for x, y in zip(b, b[1:])):
+        return [[max(p, u), min(q, v)] for p, q in a for u, v in b if max(p, u) < min(q, v)]
+    ends = [v for _, v in b]
+    out = []
+    for p, q in a:
+        for k in range(bisect.bisect_right(ends, p), len(b)):
+            u, v = b[k]
+            if u >= q:
+                break
+            if max(p, u) < min(q, v):
+                out.append([max(p, u), min(q, v)])
+    return out
 
 
 def _size(cuts) -> int:
@@ -402,10 +421,11 @@ RADIO = {0: "the pilot's sticks, held in a certain position", 1: "a switch on th
 def chosen_by(status: list, asked: list, told: list) -> list[tuple]:
     """[(time, mode before, mode after, who)] for each time another mode was chosen. A radio's request counts only if it asked for just that mode"""
     out = []
+    clocks = {id(x): [r[0] for r in x] for x in (asked, told)}
     for p, q in zip(status, status[1:]):
         if p[4] is None or q[4] is None or p[4] == q[4]:
             continue
-        near = lambda rows: [x for x in rows if -1_200_000 < x[0] - q[0] < 300_000]  # noqa: E731
+        near = lambda rows: rows[bisect.bisect_right(clocks[id(rows)], q[0] - 1_200_000) : bisect.bisect_left(clocks[id(rows)], q[0] + 300_000)][-AT_ONCE:]  # noqa: E731, B023
         radio = [x for x in near(asked) if x[1] == SWITCH_MODE and x[3] == q[4]]
         sent = [x for x in near(told) if x[1] in SET_MODE]
         who = RADIO.get(radio[-1][2]) if radio else ("a message from outside, such as a ground station, an app or another computer" if sent[-1][2] else "the autopilot's own programs") if sent else None
@@ -435,6 +455,8 @@ def check_flight(path: str) -> dict:
     status, flags = [x for x in get("vehicle_status") if x[1] is not None], [x for x in get("vehicle_control_mode") if x[1] is not None]
     if not status:
         return {**out, "error": "the autopilot's mode is not in this log, so it can't show who was in control"}
+    if (n := sum(p[1:3] != q[1:3] or p[4] != q[4] for p, q in zip(status, status[1:]))) > MOST_CHANGES:
+        return {**out, "error": too_restless(n)}
     seen = sorted({x[0] for name in WANT if name not in ("input_rc", "logger_status", "action_request", "vehicle_command") for x in get(name)})
     start, end = min(u["begin"], status[0][0]), seen[-1]
     seen = [start, *(t for t in seen if t > start)]
@@ -462,13 +484,17 @@ def check_flight(path: str) -> dict:
     unknown = merged([*unknown, *_both(on, silent)])
     # the two records of the mode
     st = [x[0] for x in status]
+    def around(t):
+        i = max(0, bisect.bisect_left(st, t - NEAR) - 1)
+        return status[i : min(i + AT_ONCE, bisect.bisect_right(st, t + NEAR))]
+
     differ = []
     for t, manual, offboard, _ in flags:
-        near = status[max(0, bisect.bisect_left(st, t - NEAR) - 1) : bisect.bisect_right(st, t + NEAR)]
+        near = around(t)
         if near and not any(x[1] not in PERSON and x[1] not in AUTO and x[1] != 14 or ((x[1] in PERSON) == bool(manual) and (x[1] == 14) == bool(offboard)) for x in near):
             differ.append(t)
     # and the two records of whether the motors were on
-    switched = [t for t, _, _, armed in flags if armed is not None and (near := status[max(0, bisect.bisect_left(st, t - NEAR) - 1) : bisect.bisect_right(st, t + NEAR)]) and not any((x[2] == 2) == armed for x in near)]
+    switched = [t for t, _, _, armed in flags if armed is not None and (near := around(t)) and not any((x[2] == 2) == armed for x in near)]
     agrees = len(differ) < 2 and len(switched) < 2
     noise = [t for t in garbled([x for x in get("input_rc") if x[1]]) if any(a <= t <= b for a, b in on)]
     hands = without(_hands(get("manual_control_setpoint")), near_noise(noise))
@@ -487,6 +513,8 @@ def check_flight(path: str) -> dict:
     P, A, O, U = (_size(x) * 1000 for x in (person, auto, outside, unknown))
     nudged = [x for x in _both(hands, itself) if x[1] - x[0] > 200_000] or merged([*shoved, *beside])
     heard = listened([x[0] for x in get("manual_control_setpoint") if x[10] is not False], itself)
+    source = {x[9] for x in get("manual_control_setpoint") if x[9]}
+    by_link = bool(source) and all(s > 1 for s in source)
     of = f"of the {fmt_dur(flown)} with the motors on"
     if len(differ) > 1:
         head, sub = "This log contradicts itself about who was in control", f"The autopilot writes its mode down in two places, and they disagree {len(differ)} times, first at {fmt_rel(differ[0] * 1000, base)}. In an untouched file they agree. An edit does this, and damaged bytes can too."
@@ -499,7 +527,7 @@ def check_flight(path: str) -> dict:
     elif O >= max(P, A):
         head, sub = f"Another computer was in control for {fmt_dur(O)} {of}", "The autopilot took its commands from outside. This log can't say whether a person was behind that computer."
     elif P >= A:
-        head, sub = f"A person was in control for {fmt_dur(P)} {of}", "That is the time in modes that a person flies or drives in, hands on the stick or not."
+        head, sub = f"A person was in control for {fmt_dur(P)} {of}", "That is the time in modes that a person flies or drives in, hands on the stick or not." + (BY_LINK if by_link else "")
     else:
         head, sub = f"The autopilot was in control for {fmt_dur(A)} {of}", f"A person was for {fmt_dur(P)}." if P else "No person took over."
     before = f"{head}. {sub}"
@@ -540,7 +568,6 @@ def check_flight(path: str) -> dict:
     mode_at = lambda t: title(status[max(0, bisect.bisect_right(st, t) - 1)][1])
     within = lambda cuts: " ".join(f"{fmt_rel(a * 1000, base)} to {fmt_rel(b * 1000, base)}, in {mode_at(a)}." for a, b in cuts[:6]) + (f" And {len(cuts) - 6} more." if len(cuts) > 6 else "")
     breaks = "The file ends in the middle of a message, so whatever came after that isn't in it. A battery that is pulled out can do that, and so can a copy that stopped early or a cut." if u["cut"] else f"The last {u['lost']:,} bytes of the file can't be read." if u["lost"] else ""
-    source = {x[9] for x in get("manual_control_setpoint") if x[9]}
     fail = merged([t, status[i + 1][0] if i + 1 < len(status) else end] for i, (t, _, armed, bad, *_) in enumerate(status) if bad and armed == 2)
     less = short_of(u["places"])
     lacks = f"About once a second the recorder notes how much it has written. Up to {fmt_rel(less[0] * 1000, base)} that fits the file. From {fmt_rel(less[1] * 1000, base)} on at least {less[2]:,} bytes are missing. A failing memory card can lose bytes too." if less else ""

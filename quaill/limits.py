@@ -15,10 +15,13 @@ import shutil
 from pathlib import Path
 
 from .mcapio import UnreadableLog
+from .older import isjunction
 
 TIMES = 100  # real logs pack to a fifth or so, and to a fiftieth where little happens
 PIECE = 1 << 28  # one message or one chunk may always be this big, unpacked; above it, up to TIMES its packed size
 WHOLE = 1 << 32  # and all of a log this big
+PIECES = 1000  # packed parts, one behind the other, in one chunk
+FEW = 2_000_000  # messages; one of them takes about 500 bytes of memory, however small it is in the file
 SPARE = 1 << 29  # bytes that unpacking leaves free on the disk
 WINDOWS = os.name == "nt"
 
@@ -31,7 +34,7 @@ def too_big(what: str, most: int) -> UnreadableLog:
 def elsewhere(f) -> str:
     """the other computer that a link leads to, or nothing. The link is read, not followed."""
     for _ in range(10):
-        if not WINDOWS or not (os.path.islink(f) or os.path.isjunction(f)):
+        if not WINDOWS or not (os.path.islink(f) or isjunction(f)):
             return ""
         to = os.readlink(f)
         if re.match(r"[\\/]{2}(?![?.][\\/][A-Za-z]:)", to):
@@ -78,7 +81,7 @@ def unpacked(kind: str, b: bytes, least: int = 0) -> bytes:
         if n > most:
             raise too_big("a part of this log", most)
         d = zstandard.ZstdDecompressor()
-        out = d.decompressobj().decompress(b) if n >= 0 else d.stream_reader(b).read(most + 1)
+        out = d.decompress(b, max_output_size=max(n, 1)) if n >= 0 else d.stream_reader(b).read(most + 1)  # never more than it says, or than the limit
         whole = len(out) >= max(n, least)
     elif kind == "lz4":
         import lz4.frame
@@ -87,8 +90,11 @@ def unpacked(kind: str, b: bytes, least: int = 0) -> bytes:
         out = d.decompress(b, max_length=most + 1)
         whole = d.eof
     elif kind == "bz2":
-        out, rest = b"", b
+        out, rest, pieces = b"", b, 0
         while rest and len(out) <= most:
+            pieces += 1
+            if pieces > PIECES:
+                raise UnreadableLog(f"a part of this log is made of more than {PIECES:,} packed pieces, as no recorder's is")
             d = bz2.BZ2Decompressor()
             out += d.decompress(rest, most + 1 - len(out))
             whole, rest = d.eof, d.unused_data
@@ -104,14 +110,29 @@ def unpacked(kind: str, b: bytes, least: int = 0) -> bytes:
 class Budget:
     """what all parts of one log may unpack to"""
 
-    def __init__(self, size: int):
-        self.most = self.left = max(WHOLE, TIMES * size)
+    def __init__(self, size: int, least: int = WHOLE):
+        self.most = self.left = max(least, TIMES * size)
+        self.messages = max(FEW, size)  # each has its own time, so it takes more than one byte, however well it is packed
 
-    def spend(self, b: bytes) -> bytes:
+    def spend(self, b: bytes, messages: int = 0) -> bytes:
         self.left -= len(b)
+        self.messages -= messages
         if self.left < 0:
             raise too_big("this log", self.most)
+        if self.messages < 0:
+            raise UnreadableLog("this log holds millions of messages in very few bytes, as no recorder's does")
         return b
+
+
+def _crowded(b: bytes, most: int) -> bool:
+    """are there more than so many records in this unpacked chunk? Looked at before the library makes an object of each"""
+    at, n = 0, 0
+    while at + 9 <= len(b) and n <= most:
+        at += 9 + int.from_bytes(b[at + 1 : at + 9], "little")
+        n += 1
+    return n > most
+
+
 
 
 class _Counted:
@@ -139,13 +160,17 @@ def unpack_file(src: Path, dst: Path) -> None:
             zstandard.ZstdDecompressor().copy_stream(fi, _Counted(fo, min(most, room), why))
 
 
-def limited_mcap() -> None:
+_chunks: list[Budget] = [Budget(0)]  # what the chunks of the log that is being read may unpack to
+
+
+def limited_mcap(size: int = 0) -> None:
     """The MCAP package unpacks a chunk to whatever size it has. This puts the limit in between, once. Where it unpacks differs from one version
     of the package to the next (1.7 moved it), so a tiny log is read first: a version that goes past the limit isn't used."""
     from dataclasses import replace
 
     from mcap import reader, stream_reader
 
+    _chunks[0] = Budget(size)
     if getattr(stream_reader, "limited", False):
         return
     seen = []
@@ -154,7 +179,11 @@ def limited_mcap() -> None:
         def limited(chunk, *a, **k):
             seen.append(1)
             if chunk.compression in ("zstd", "lz4"):
+                packed = len(chunk.data)
                 chunk = replace(chunk, compression="", data=unpacked(chunk.compression, chunk.data, chunk.uncompressed_size))
+                if len(chunk.data) > 31 * _chunks[0].messages and len(chunk.data) > 10 * packed and _crowded(chunk.data, _chunks[0].messages):
+                    _chunks[0].spend(b"", _chunks[0].messages + 1)
+            _chunks[0].spend(chunk.data)  # an index may name the same chunk again and again
             if chunk.compression == "" and chunk.data.startswith(bytes(9)):
                 raise ValueError("damaged: zeros instead of a record")
             return own(chunk, *a, **k)

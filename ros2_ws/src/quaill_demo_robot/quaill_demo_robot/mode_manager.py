@@ -15,6 +15,7 @@ import json
 
 import rclpy
 from geometry_msgs.msg import Twist
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_msgs.msg import String
 
@@ -38,7 +39,8 @@ class ModeManager(Node):
         self._announce("AUTONOMOUS", "", "startup: autonomy active")
 
     def _announce(self, mode_name: str, operator_ref: str, reason: str) -> None:
-        self.pub_mode.publish(String(data=json.dumps({"mode_name": mode_name, "operator_ref": operator_ref, "reason": reason})))
+        self.said = String(data=json.dumps({"mode_name": mode_name, "operator_ref": operator_ref, "reason": reason}))
+        self.pub_mode.publish(self.said)
         self.get_logger().info(f"control -> {mode_name}{' (' + operator_ref + ')' if operator_ref else ''}: {reason}")
 
     def _on_auto(self, msg: Twist) -> None:
@@ -53,6 +55,7 @@ class ModeManager(Node):
         self.pub_cmd.publish(msg)
 
     def _tick(self) -> None:
+        self.pub_mode.publish(self.said)  # again and again: whoever starts listening later has to learn the mode too
         if self.manual and (self.get_clock().now().nanoseconds - self.last_teleop_ns) > self.timeout * 1e9:
             self.manual = False
             self._announce("AUTONOMOUS", "", f"no teleop input for {self.timeout:g} s; autonomy resumed")
@@ -63,7 +66,7 @@ def main(args=None) -> None:
     node = ModeManager()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()

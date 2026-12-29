@@ -19,6 +19,8 @@ import bisect
 import math
 import operator
 
+from ..older import sumprod
+
 NS = 1_000_000_000
 JOINTS = "JointState"
 ARM_TYPES = {JOINTS, "JointTrajectory", "Float64MultiArray"}
@@ -122,8 +124,8 @@ def _corr(x, y) -> float:
         return 0.0
     mx, my = math.fsum(x) / n, math.fsum(y) / n
     x, y = [p - mx for p in x], [q - my for q in y]
-    a, b = math.sumprod(x, x), math.sumprod(y, y)
-    return math.sumprod(x, y) / math.sqrt(a * b) if a > 0 and b > 0 else 0.0
+    a, b = sumprod(x, x), sumprod(y, y)
+    return sumprod(x, y) / math.sqrt(a * b) if a > 0 and b > 0 else 0.0
 
 
 def measured(rows: list[Row]) -> bool:

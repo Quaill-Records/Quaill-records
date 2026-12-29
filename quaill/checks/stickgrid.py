@@ -19,6 +19,7 @@ software that sends speeds as 16-bit numbers, or copies a list made with a stick
 """
 from __future__ import annotations
 
+import bisect
 import math
 from collections import Counter
 from dataclasses import replace
@@ -55,9 +56,14 @@ def _fit(vals: list[float], top: float, fewest: int = FEWEST, most: int = MOST, 
         for m in range(max(1, math.ceil((b - a) / hi)), int((b - a) / lo) + 1):
             step, base, on = (b - a) / m, a, []
             for reach in reaches:  # widen while refining: the spacing gets more exact with distance
-                on = [(round((v - base) / step), v) for v in vals if abs(v - base) <= reach * step]
-                on = [(k, v) for k, v in on if abs(v - base - k * step) <= 3 * tol * step]
-                if len(on) < 2 or len({k for k, _ in on}) < 2:
+                far, near = reach * step, 3 * tol * step
+                on = []
+                for v in vals[bisect.bisect_left(vals, base - 1.001 * far) : bisect.bisect_right(vals, base + 1.001 * far)]:  # vals are in order
+                    if abs(v - base) <= far:
+                        k = round((v - base) / step)
+                        if abs(v - base - k * step) <= near:
+                            on.append((k, v))
+                if len(on) < 2 or on[0][0] == on[-1][0]:
                     break
                 mk, mv = sum(k for k, _ in on) / len(on), sum(v for _, v in on) / len(on)
                 step = sum((k - mk) * (v - mv) for k, v in on) / sum((k - mk) ** 2 for k, _ in on)
@@ -65,8 +71,16 @@ def _fit(vals: list[float], top: float, fewest: int = FEWEST, most: int = MOST, 
             if not lo <= step <= hi or (key := round(top / step, 1)) in seen:
                 continue
             seen.add(key)
-            n = sum(abs((v - base) / step - round((v - base) / step)) <= tol for v in vals)
-            if best is None or n > best[2]:
+            n, spare = 0, len(vals) - (best[2] if best else -1)
+            for v in vals:
+                x = (v - base) / step
+                if abs(x - round(x)) <= tol:
+                    n += 1
+                else:
+                    spare -= 1
+                    if spare <= 0:  # can't beat the best any more
+                        break
+            if spare > 0:
                 best = (step, base, n)
     return best
 

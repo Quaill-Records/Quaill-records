@@ -34,7 +34,7 @@ def record(version, kind, body, first=77):
     return bytes([kind, n]) + body + b"\xff"
 
 
-def log(modes, seconds=60, version=8, sticks=None, speed=None, lost=None, high=None, tips=(), hole=None, summary=None, photo=b"", big=False, extra=()):
+def log(modes, seconds=60, version=8, sticks=None, speed=None, lost=None, high=None, tips=(), hole=None, summary=None, photo=b"", big=False, extra=(), remote=True):
     """modes: [(second, mode, reason)]; sticks, speed, high: second -> (roll, pitch, throttle, yaw) of -1 to 1, m/s, m"""
     out, rounds = b"", 0
     tips = list(tips)
@@ -47,7 +47,8 @@ def log(modes, seconds=60, version=8, sticks=None, speed=None, lost=None, high=N
         osd = struct.pack("<2d3h", 0.1, 0.2, int((high(s) if high else 10) * 10), int((speed(s) if speed else 0) * 10), 0) + bytes(8)
         osd += bytes([mode | gone << 7, 0, 0b1110 if s < seconds - 0.15 else 0, 0, 0, 0, 12, why, 0, 0, 0, 0]) + struct.pack("<H", k + 1) + bytes(9)
         out += record(version, 1, osd, k % 256)
-        out += record(version, 4, struct.pack("<5H", *(int(1024 + 660 * v) for v in (sticks(s) if sticks else (0, 0, 0, 0))), 1024) + bytes(5), 255 - k % 256)
+        if remote:
+            out += record(version, 4, struct.pack("<5H", *(int(1024 + 660 * v) for v in (sticks(s) if sticks else (0, 0, 0, 0))), 1024) + bytes(5), 255 - k % 256)
         while tips and tips[0][0] <= s:
             out += record(version, 9, tips.pop(0)[1].encode() + bytes(8))
         if big and k % 50 == 0:
@@ -89,6 +90,10 @@ with tempfile.TemporaryDirectory() as d:
     check("the radio signal and the app's messages", near(sum(b - a for a, b in r["radio_lost"]), 5) and "00:22: Remote: Signal lost." in rows(r)["What did the app tell the pilot?"][1], rows(r))
     r = run(log([(0, 6, 0), (10, 26, 0)], sticks=lambda s: (0.8 if int(s * 5) % 2 else -0.5, 0, 0, 0) if 30 <= s < 35 else (0, 0, 0, 0)))
     check("a stick moved while the drone tracked something", rows(r)["Did somebody move the stick while the drone flew itself?"][0] == "Found" and "00:29.90" in rows(r)["Did somebody move the stick while the drone flew itself?"][1], rows(r)["Did somebody move the stick while the drone flew itself?"])
+    r = run(log([(0, 6, 0)], extra=[(29, bytes(20))]))
+    check("HONEST: the remote's sticks are there: nothing about a program", "program" not in r["plain"]["sub"], r["plain"]["sub"])
+    r = run(log([(0, 6, 0)], remote=False, extra=[(29, bytes(20))]))
+    check("only the app's sticks: a program may have sent them", "A person was in control" in r["plain"]["head"] and "or a program" in r["plain"]["sub"], r["plain"]["sub"])
     r = run(log([(0, 6, 0), (10, 17, 0)]))
     check("stick positions from an app are neither a person nor the drone", "An app was in control" in r["plain"]["head"] and flight_fits(r, "person")[0] != "FITS", r["plain"]["head"])
 

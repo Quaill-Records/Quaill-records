@@ -27,11 +27,11 @@ def holes(con: sqlite3.Connection) -> tuple[list[tuple[int | None, int, int]], i
     if "INTEGER PRIMARY KEY" not in str(con.execute("SELECT sql FROM sqlite_master WHERE name = 'messages'").fetchone()).upper():
         return [], 0  # not the recorder's own table
     freed = con.execute("PRAGMA freelist_count").fetchone()[0]
-    first, last, n = con.execute("SELECT min(id), max(id), count(*) FROM messages").fetchone()
+    first, last, n = con.execute("SELECT min(id), max(id), count(*) FROM messages NOT INDEXED").fetchone()
     if not n or first < 1 or last == n:
         return [], freed
     out, before, t0 = [], 0, None
-    for i, t in con.execute("SELECT id, timestamp FROM messages ORDER BY id"):
+    for i, t in con.execute("SELECT id, timestamp FROM messages NOT INDEXED ORDER BY id"):
         if i != before + 1:
             out.append((t0, int(t), i - before - 1))
         before, t0 = i, int(t)
@@ -45,6 +45,7 @@ class Skips(list):
     """the places where numbers skip, and `run_on`: long silences over which every sender goes on with its very next number"""
 
     run_on: list = []  # noqa: RUF012
+    holes: dict = {}  # noqa: RUF012   {topic: when its numbers didn't go on by one}, for the topics whose numbers can be used
 
 
 SILENT = 10 * NS  # and ten times as long as the sender usually waits
@@ -63,7 +64,7 @@ def _run_on(silences: list[tuple[int, int, bool]]) -> list[tuple[int, int]]:
 def skips(numbers: dict[str, list[tuple[int, int]]]) -> list[dict]:
     """numbers: {topic, or topic\\0sender: [(the sender's number, time)]} in the order of the file. Where senders skip numbers: [{"from", "to", "topics": {topic: how many},
     "hidden": ns that the numbers took and the clock doesn't show, or 0}]. A topic whose numbers don't run 1, 2, 3 (several senders, thinned out) isn't used."""
-    found, pace, times, silences = [], {}, {}, []
+    found, pace, times, silences, holes = [], {}, {}, [], {}
     for topic, v in numbers.items():
         steps = [(b[0] - a[0], a[1], b[1], a[0]) for a, b in zip(v, v[1:], strict=False)]
         ones = sum(n == 1 for n, *_ in steps)
@@ -71,6 +72,7 @@ def skips(numbers: dict[str, list[tuple[int, int]]]) -> list[dict]:
             continue
         pace[topic], times[topic] = median((b[1] - a[1]) / 20 for a, b in zip(v, v[20:], strict=False)), sorted(t for _, t in v)  # 20 at a time: messages can arrive in bundles
         have = sorted({n for n, _ in v})
+        holes.setdefault(topic.partition("\0")[0], []).extend(t for n, a, b, _ in steps if n != 1 for t in (a, b))
         silences += [(a, b, n == 1) for n, a, b, _ in steps if b - a >= max(SILENT, 10 * pace[topic])]
         for k, (n, a, b, first) in enumerate(steps):
             if not 1 < n < 10**7 or not (gone := have[bisect_right(have, first)] - first - 1):
@@ -88,7 +90,7 @@ def skips(numbers: dict[str, list[tuple[int, int]]]) -> list[dict]:
         return i > 0 and j < len(t) and a - t[i - 1] <= near and t[j] - b <= near
 
     groups = Skips()
-    groups.run_on = _run_on(silences)
+    groups.run_on, groups.holes = _run_on(silences), holes
     for a, b, topic, n, over in sorted(found):
         if groups and a < groups[-1]["to"]:
             groups[-1]["to"] = max(b, groups[-1]["to"])
@@ -212,7 +214,7 @@ def stamp_steps(stamps: dict[str, list[tuple[int, int]]]) -> list[dict]:
             i, j = bisect_right(t, a), bisect_left(t, b)
             there += i >= 5 and len(t) - j >= 5 and t[j] - t[i - 1] < 5 * NS + b - a
         if len(with_it) > 2 and 2 * len(with_it) > there:
-            out.append({"at": a, "size": int(size), "senders": len(with_it), "of": max(there, len(with_it))})
+            out.append({"at": a, "topics": sorted(with_it), "size": int(size), "senders": len(with_it), "of": max(there, len(with_it))})
     return out
 
 
@@ -327,6 +329,12 @@ def check_stated(log: LogFile) -> list[Finding]:
             if not m.topic.startswith("/quaill/"):
                 stamps.setdefault(m.topic, []).append((m.log_time, m.stamp))
         log.steps = [] if any(g["hidden"] or g.get("unsure") for g in log.skips) else stamp_steps(stamps)  # the senders' numbers say it already, and more surely
+    holes = getattr(log.skips, "holes", {})
+    whole = lambda g: sum(t in holes for t in g["topics"]) > 2 and not any(abs(t - g["at"]) < 5 * NS for k in g["topics"] for t in holes.get(k, ()))
+    if set_ := [g for g in log.steps if whole(g)]:  # what those senders sent is all here: their clock was set
+        log.steps = [g for g in log.steps if not whole(g)]
+        each = "; ".join(f"{fmt_dur(g['size'])} at {fmt_rel(g['at'], log.start)}" for g in set_[:5]) + (f"; and {len(set_) - 5} more places" if len(set_) > 5 else "")
+        F.append(Finding("CLOCK_WAS_SET", "L0", "info", f"the times that the senders put in their messages step ahead of the log's clock ({each}), and their own numbers run on without a hole. So nothing that they sent is missing: the robot's clock was set forward while another computer recorded. Only a cut after which somebody also wrote new numbers into every message would look the same", set_[0]["at"], set_[-1]["at"]))
     if log.gone:
         cut = [h for h in cut_out(log) if h[0] is not None]
         F.append(Finding("MESSAGES_TAKEN_OUT", "L0", "fail" if cut_out(log) else "warn", taken_out(log), min((h[0] for h in cut), default=None), max((h[1] for h in cut), default=None)))

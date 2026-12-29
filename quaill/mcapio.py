@@ -11,9 +11,12 @@ so the generator can write real ros2msg schemas and the checker can decode them 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import re
 import struct
 from collections import Counter
+from contextlib import redirect_stderr
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -159,14 +162,36 @@ _DECODERS: dict[tuple[str, bytes], object] = {}
 _ENCODERS: dict[tuple[str, str], object] = {}
 
 
+MOST_SCHEMA = 1_000_000  # bytes; the longest standard one has a few thousand
+
+
+def only_fields(text: str) -> str:
+    """A type's description without comments and constants. They say nothing about the bytes, and the library reads them with patterns that
+    a line made for it keeps busy for years."""
+    out = []
+    for line in text.splitlines():
+        kind, _, rest = line.split("#")[0].strip().replace("\t", " ").partition(" ")
+        if kind.startswith("===") or kind == "MSG:" or kind and "=" not in re.split("[\"']", rest)[0]:
+            out.append(f"{kind} {rest.strip()}".strip())
+    return "\n".join(out)
+
+
 def cdr_decoder(schema_name: str, schema_data: bytes):
     if not ROS2_SUPPORT:
         raise RuntimeError("mcap-ros2-support is not installed; cannot decode CDR messages")
     key = (schema_name, schema_data)
     d = _DECODERS.get(key)
     if d is None:
-        d = _generate_dynamic(schema_name, schema_data.decode())[schema_name]
-        _DECODERS[key] = d
+        try:
+            if len(schema_data) > MOST_SCHEMA:
+                raise ValueError("the description is too long")
+            with redirect_stderr(io.StringIO()):  # the library prints a line that it can't read, as it is in the file
+                d = _generate_dynamic(schema_name, only_fields(schema_data.decode()))[schema_name]
+        except Exception as e:
+            d = e
+        _DECODERS[key] = d  # a bad one too: it would be read again for every message
+    if isinstance(d, Exception):
+        raise ValueError(f"this type can't be read: {type(d).__name__}")
     return d
 
 

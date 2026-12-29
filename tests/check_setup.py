@@ -40,6 +40,7 @@ def log(path, *, ignored, ramp=False):
         twist = w.register_channel("/nav/cmd_vel", "json", w.register_schema("geometry_msgs/msg/Twist", "jsonschema", b"{}"))
         s2 = w.register_schema("geometry_msgs/msg/Twist", "jsonschema", b"{}")
         tele, out = (w.register_channel(t, "json", s2) for t in ("/teleop/cmd_vel", "/cmd_vel"))
+        wheels = w.register_channel("/wheels", "json", w.register_schema("acme_msgs/msg/WheelSpeeds", "jsonschema", b"{}"))
         joy = w.register_channel("/joy", "json", w.register_schema("sensor_msgs/msg/Joy", "jsonschema", b"{}"))
 
         def put(c, t, d):
@@ -56,6 +57,7 @@ def log(path, *, ignored, ramp=False):
             if ramp:  # an acceleration limit so slow that the commands hardly look like the stick
                 now = [now[0] + max(-0.01, min(0.01, 0.8 * a - now[0])), now[1] + max(-0.01, min(0.01, 1.1 * b - now[1]))]
                 person = cmd(*now)
+            put(wheels, t, {"left": 0.1, "right": k / 1800})
             put(joy, t, {"axes": [a, b, 0.0, 0.0], "buttons": [1, 0, 0, 0]})
             put(tele, t + 4_000_000, person)
             put(twist, t + 5_000_000, soft)
@@ -78,6 +80,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
                     "a rate of nothing": {"batch": {"rate": 0}}, "yes in words": {"batch": {"sent_commands": "no"}}}.items():
         code, out, err = quaill("drove", d / "driven.mcap", "--setup", setup("x.json", **k))
         say(code == 2 and "setup file" in err and not out, f"{name} stops before any log is read", (code, out, err))
+    (d / "twice.json").write_text('{"motors": ["/cmd_vel"], "motors": []}')
+    code, out, err = quaill("drove", d / "driven.mcap", "--setup", d / "twice.json")
+    say(code == 2 and "twice" in err and not out, "a key that stands twice stops: only one would count", (code, out, err))
+    for v in (False, 0, {}):
+        say(quaill("drove", d / "driven.mcap", "--setup", setup("f.json", motors=v))[0] == 2, f"motors: {v} is no list, and not an empty answer either")
+    say(quaill("drove", d / "driven.mcap", "--setup", setup("f.json", motors=None, person=""))[0] == 0, "a question left empty is fine")
+    for k, t in (("motors", "/joy"), ("motors", "/wheels"), ("person", "/wheels")):
+        code, out, _ = quaill("drove", d / "driven.mcap", "--setup", setup("w.json", **{k: [t]}))
+        say(code == 0 and "that answer changed nothing" in out, f"{t} under {k} can't be used, and the report says so", out)
+    say("changed nothing" not in quaill("drove", d / "driven.mcap", "--setup", setup("w.json", person=["/joy"], motors=["/cmd_vel"], software=["/wheels"]))[1], "answers that are used aren't called unused")
     say(quaill("drove", d / "driven.mcap", "--setup", d / "none.json")[0] == 2, "a setup file that isn't there stops")
     s = load_setup(str(setup("n.json", robot="cart", motors="cmd_vel", _note="mine", batch={"rate": 30, "sent_commands": True})))
     say(s.motors == ["/cmd_vel"] and s.batch == {"rate": 30, "sent_commands": True}, "one name may stand alone, without its slash, and notes are allowed", s)

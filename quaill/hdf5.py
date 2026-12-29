@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from .limits import here
+from .older import digest as sha256_of
 
 ENDINGS = (".hdf5", ".h5")
 ACTION = ("action", "actions")
@@ -19,6 +20,8 @@ NOT_POSITION = re.compile(r"target|cmd|command|action|desired|goal|(^|_)(vel|vel
 MOST_VALUES = 40_000_000  # numbers from one dataset; more doesn't fit into an ordinary computer's memory as Python numbers
 PACKED = 20  # of them per byte of the file: real numbers don't pack that small, so a file like that was made to fill the memory
 FLAG = re.compile(r"(^|_)(is_)?intervention$", re.I)
+MOST_LOOKS = 200_000  # names looked up in one file, and a hundredth of its bytes more: links can lead in circles, or from ten to ten to ten
+_looks = [0]
 RATE = re.compile(r"^(fps|hz|frequency|control_freq|control_frequency|control_hz|frame_rate)$", re.I)
 
 
@@ -29,7 +32,11 @@ def files_of(path: str) -> list[Path]:
 
 
 def _natural(s: str):
-    return [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"(\d+)", s) if x]
+    return [(0, int(x), "") if x.isdecimal() else (1, 0, x) for x in re.split(r"(\d+)", s) if x]
+
+
+class Tangled(Exception):
+    pass
 
 
 def _follow(at, path: str, depth: int):
@@ -44,6 +51,9 @@ def _get(group, name: str, depth=0):
     is not followed, because the file's fingerprint wouldn't cover what is read there."""
     import h5py
 
+    _looks[0] -= 1
+    if _looks[0] < 0 or group.name and group.name.count("/") > 50:
+        raise Tangled
     try:
         link = group.get(name, getlink=True) if group.id.links.get_info(name.encode('utf-8', 'surrogateescape')).type != h5py.h5l.TYPE_EXTERNAL else None
     except (KeyError, RuntimeError):
@@ -72,6 +82,11 @@ def fits(rows: int, wide: int, size: int, before: int = 0) -> bool:
     """a table of this shape, from a file or files of this many bytes"""
     n = before + rows * wide
     return n <= MOST_VALUES or n <= PACKED * size
+
+
+def _whole_number(x) -> bool:
+    """true or false, or a number: bool is a kind of enumeration in HDF5"""
+    return x.dtype.kind in "biuf"
 
 
 def _table(x, length=None) -> bool:
@@ -116,6 +131,8 @@ def _rate(group) -> float:
                 if RATE.match(k):
                     try:
                         x = _get(g, k) if where is g else where[k]
+                        if getattr(getattr(x, "dtype", None), "kind", "f") not in "biufO":  # one text can be declared gigabytes long
+                            continue
                         v = float(x[()] if getattr(x, "size", 1) == 1 and hasattr(x, "shape") else x)
                     except (TypeError, ValueError):
                         continue
@@ -140,35 +157,38 @@ def read(path: str) -> dict:
     try:
         import h5py
     except ImportError:
-        return {"error": "reading HDF5 datasets needs h5py: pip install h5py"}
+        return {"error": "reading HDF5 datasets needs h5py: pip install \"quaill-records[arms]\""}
     root, sha = Path(path), hashlib.sha256()
-    out: dict = {"actions": [], "states": [], "episodes": [], "said": [], "names": [], "broken": [], "notes": [], "columns": None, "fps": 0.0}
+    out: dict = {"actions": [], "states": [], "episodes": [], "said": [], "names": [], "broken": [], "notes": [], "columns": None, "fps": 0.0, "without": 0, "rates": []}
     rates, size, total = set(), 0, 0
     for f in files_of(path):
         label = f.name if root.is_file() else f.relative_to(root).as_posix()
         try:
+            _looks[0] = MOST_LOOKS + f.stat().st_size // 100
             with h5py.File(f, "r") as h:
-                new, much, size = [], 0, size + f.stat().st_size
+                new, much, size, empty = [], 0, size + f.stat().st_size, 0
                 for name, g in _episodes(h):
                     act, pos = _columns(g)
                     if not act or act[0][1].shape[0] < 2:
+                        empty += 1
                         continue
                     n = act[0][1].shape[0]
                     much += n * sum(x.shape[1] for _, x in act + pos)
                     if not fits(much, 1, size, total) or any(x.chunks and x.chunks[0] * x.chunks[1] > max(MOST_VALUES, PACKED * size) for _, x in act + pos):
                         raise MemoryError
                     join = lambda cols: [tuple(float(v) for part in row for v in part) for row in zip(*(x[()].tolist() for _, x in cols))] if cols else [()] * n
-                    flag = next((x for k in g if FLAG.search(k) and hasattr(x := _get(g, k), "shape") and x.shape[:1] == (n,) and x.size <= 200 * n), None)
+                    flag = next((x for k in g if FLAG.search(k) and hasattr(x := _get(g, k), "shape") and _whole_number(x) and x.shape[:1] == (n,) and x.size <= 200 * n), None)
                     said = [bool(x[0] if isinstance(x, list) else x) for x in flag[()].tolist()] if flag is not None else [None] * n
                     new.append((f"{label}:{name}" if name else label, join(act), join(pos), said, ([k for k, _ in act], [k for k, _ in pos]), _rate(g) or _rate(h)))
                 if _points_away(h, not new):
                     out["notes"].append(f"{label}: Something in these files is only a pointer to another file. It was left out: give the file or folder that holds the numbers themselves.")
         except Exception as e:  # one damaged file must not hide the rest
-            out["broken"].append(f"{label}: {'more numbers than fit into memory' if isinstance(e, MemoryError) else type(e).__name__}")
+            out["broken"].append(f"{label}: {'more numbers than fit into memory' if isinstance(e, MemoryError) else 'its links lead in circles, or to far more names than a file of this size has' if isinstance(e, (Tangled, RecursionError)) else type(e).__name__}")
             continue
         with f.open("rb") as fh:
             total += much
-            sha.update(hashlib.file_digest(fh, "sha256").digest())
+            out["without"] += empty or not new
+            sha.update(sha256_of(fh))
         for name, a, s, said, columns, rate in new:
             i = len(out["names"])
             out["names"].append(name)
@@ -178,6 +198,7 @@ def read(path: str) -> dict:
             out["episodes"] += [i] * len(a)
             out["columns"] = out["columns"] or columns
             rates.add(rate)
+            out["rates"].append(rate)
     out["fps"] = rates.pop() if len(rates) == 1 else 0.0
     out["sha256"] = sha.hexdigest()
     return out

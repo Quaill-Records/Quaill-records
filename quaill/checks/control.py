@@ -60,6 +60,7 @@ def step_words(topic: str, steps) -> str:
 
 DOUBT = {
     "another": "the commands on {topic} were made by the joystick messages on {stick}, but {other} sent different commands at the same time, and {why}",
+    "named": "commands came on {topic}, which has a name that people use for a person's commands, but {other} sent different commands at the same time, and {why}",
     "unseen": "the commands on {topic} look made with a joystick that isn't in this log, but {other} sent different commands at the same time, and {why}",
     "unmatched": "the joystick on {stick} was moved, and no command in this log could be matched to it: the robot ignored it, or the commands were changed too much on the way, for example by a slow acceleration limit",
     "speed": "the one trigger that moves on {stick} made the commands on {topic} larger and smaller, while they turned both ways: a person may have limited the speed, and something else chose the direction",
@@ -180,6 +181,16 @@ def _touched(messages) -> set[int]:
     return out
 
 
+def _pushes(times) -> list[tuple[int, int]]:
+    out: list[list[int]] = []
+    for t in sorted(times):
+        if out and t - out[-1][1] <= 2 * NS:
+            out[-1][1] = t
+        else:
+            out.append([t, t])
+    return [(a, b) for a, b in out]
+
+
 def _is_word(m) -> bool:
     """text and sensor readings don't drive anything, whatever their topic is called"""
     kind = (m.schema_name or "").replace("/msg/", "/")
@@ -259,7 +270,7 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
     wheels = {k: sorted(v) for k, v in wheels.items()}
 
     def doubt(kind: str, topic: str, stick: str, cuts, other: str = "") -> None:
-        why = f"{tr.sink} has numbers of its own kind, so it can't be compared with the stick's commands" if tr.told and tr.sink in log.own_commands else f"{tr.sink}, which repeats the others, repeated that one" if tr.sink and known(tr) else "the log doesn't show which of the two the motors followed"
+        why = f"{tr.sink} has numbers of its own kind, so it can't be compared with the stick's commands" if tr.told and tr.sink in log.own_commands else "that is the topic the motors seem to follow. The robot may have ignored the stick, or changed its commands much on the way" if other and other == tr.sink else f"{tr.sink}, which repeats the others, repeated that one" if tr.sink and known(tr) else "the log doesn't show which of the two the motors followed"
         words = DOUBT[kind].format(topic=topic, stick=stick, other=other, why=why)
         r.doubts += [Doubt(a, b, kind, topic, stick, words) for a, b, *_ in cuts if not any(d.topic == topic and d.t_start <= b and a <= d.t_end for d in r.doubts)]
 
@@ -393,7 +404,8 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                 for h in real:
                     r.wheels = True
                     r.driven += [(a, b, h["topic"], "stick", topic) for a, b, _ in h["spans"]]
-                    F.append(Finding("STICK_MOTORS", "L2", "info", f"{h['topic']} is made by the joystick on {topic}: a number in it is {'a mix of two axes' if h['mixed'] else 'one axis'} of the stick in {h['share']:.0%} of comparisons ({h['moved']:.0%} with the stick moved in time). That was so between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in h['spans'][:12])}{f' and in {len(h["spans"]) - 12} more stretches' if len(h['spans']) > 12 else ''}. If those numbers go to the motors, whoever held that stick was driving then"))
+                    more = f" and in {len(h['spans']) - 12} more stretches" if len(h["spans"]) > 12 else ""
+                    F.append(Finding("STICK_MOTORS", "L2", "info", f"{h['topic']} is made by the joystick on {topic}: a number in it is {'a mix of two axes' if h['mixed'] else 'one axis'} of the stick in {h['share']:.0%} of comparisons ({h['moved']:.0%} with the stick moved in time). That was so between {', '.join(f'{fmt_rel(a, start)} and {fmt_rel(b, start)}' for a, b, _ in h['spans'][:12])}{more}. If those numbers go to the motors, whoever held that stick was driving then"))
                 if not real:
                     r.stick_loose += [(a, b, topic) for a, b in moved[topic]]
                     if hits:
@@ -490,14 +502,18 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                 if only_name and mine and not any(a <= T(m) <= b for m in theirs if id(m) in hands):
                     doubt("name", mine[0], "", [(a, b)])
                     continue
-                loose = [x for t in mine for x in heeded(tr, t, [(a, b)], wheels.values())[1]]
-                if mine and len(loose) == len(mine):
-                    if tr.told:
-                        continue
-                    doubt("another", mine[0], ", ".join(t for t in r.operator_topics if t not in drives) or mine[0], [(a, b)], loose[0][2])
+                if not mine:
+                    kept.append([a, b])
                     continue
-                kept.append([a, b])
-            return kept
+                stick, rest = ", ".join(t for t in r.operator_topics if t not in drives), []
+                for t in mine:  # only while it asked for movement: a topic that also says "stop" all day would drown a short drive in the planner's
+                    good, bad = heeded(tr, t, _pushes([x for x, c in drives[t] if a <= x <= b and any(abs(y) > 1e-3 for y in c)]), wheels.values())
+                    kept += [[x, y] for x, y in good]
+                    rest += [(x, y, t, other) for x, y, other in bad]
+                for x, y, t, other in rest if not tr.told else ():
+                    if not any(p <= y and x <= q for p, q in kept):
+                        doubt("another" if stick else "named", t, stick, [(x, y)], other)
+            return [[x, y] for x, y in merge([tuple(c) for c in kept])]
 
         # Consecutive not-human segments count as one stretch: a mode source that flaps between AUTONOMOUS sub-modes
         # (or between operators of an empty seat) every half second would otherwise keep each segment under the bar.
@@ -528,6 +544,10 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                     cuts = followed(cuts)
                     if not cuts:
                         continue
+                    part = [h for t, h in op[i:j] if any(a <= t <= b for a, b in cuts)]
+                    if len(set(part)) < MIN_DISTINCT_OPERATOR_MSGS:
+                        continue
+                    i, j, distinct = bisect.bisect_left(op_times, cuts[0][0]), bisect.bisect_right(op_times, cuts[-1][1]), len(set(part))
                 r.operator_cuts += [(a, b) for a, b in cuts]
                 F.append(
                     Finding(
@@ -760,6 +780,14 @@ def check_control(log: LogFile, operator_patterns: list[str] | None = None, sign
                 "a human was reported in control, but no recorded topic could be identified as carrying their commands: a human driving while the reports say otherwise would not be noticed in this log",
             )
         )
+
+    drives_at_all = any(abs(x) > 1e-9 for v in tr.all.values() for _, c in v for x in c)
+    if other and drives_at_all and not tr.told and not r.doubts and not any(f.code in ("CONTROL_SUSPECT", "CONTROL_INCONSISTENT", "STICK_REPEATS") for f in F):
+        for topic, stick in sticks.items():  # a stick was moved while the reports said software, and nothing shows what it did. One that is matched elsewhere was ignored here
+            cuts = [(max(a, x), min(b, y)) for a, b in stick_moved(stick) for x, y in ((x + EDGE_NS, y - EDGE_NS) for x, y in other) if min(b, y) - max(a, x) > 0]
+            if topic in r.operator_topics or sum(b - a for a, b in cuts) < 2 * NS or fed(stick, tr, [(start, end)]) or pushed(stick, tr, [(start, end)]) or blended(stick, tr, [(start, end)]):
+                continue
+            r.doubts += [Doubt(a, b, "unmatched", "", topic, DOUBT["unmatched"].format(stick=topic)) for a, b in cuts]
 
     by_hand = lambda t: any(a <= t <= b for a, b in human)  # noqa: E731
     r.seconded = bool(r.traced_operator_topics) or any(len({a for t, a in s if by_hand(t)}) >= MIN_DISTINCT_OPERATOR_MSGS for s in sticks.values()) or any(len({c for t, c in tr.all.get(k, []) if by_hand(t)}) >= MIN_DISTINCT_OPERATOR_MSGS for k in r.operator_topics)
